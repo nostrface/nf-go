@@ -80,7 +80,7 @@ func TestMainValidationErrors(t *testing.T) {
 		{"cross-seed bad limit", []string{"cross-seed", "--limit", "-1"}, "cross-seed: --limit must be a positive integer"},
 		{"scrape missing target", []string{"scrape"}, "scrape: usage: ow scrape <org/name> | --all"},
 		{"scrape publish missing nsec", []string{"scrape", "--all", "--publish"}, "scrape: --publish requires --nsec nsec1... or NF_NSEC env"},
-		{"import bad source", []string{"import", "other"}, "import: usage: ow import <openface|pirateface> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]"},
+		{"import bad source", []string{"import", "other"}, "import: usage: nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]"},
 		{"import bad limit", []string{"import", "openface", "--limit", "abc"}, "import: --limit must be a positive integer"},
 		{"import bad min-seeders", []string{"import", "openface", "--min-seeders", "x"}, "import: --min-seeders must be a non-negative integer"},
 		{"hf-import missing id", []string{"hf-import"}, USAGE},
@@ -91,6 +91,8 @@ func TestMainValidationErrors(t *testing.T) {
 		{"report missing nsec", []string{"report", "org/name"}, "report: --nsec nsec1... or NF_NSEC env is required"},
 		{"report bad type", []string{"report", "org/name", "--nsec", "nsec1x", "--type", "spam!"}, `report: --type must be one of spam|scam|mislabeled|malware|other (got "spam!")`},
 		{"torznab bad port", []string{"torznab", "--relay", "ws://a", "--port", "0"}, "torznab: --port must be an integer 1-65535"},
+		{"serve bad port", []string{"serve", "--relay", "ws://a", "--port", "-1"}, "serve: --port must be an integer 0-65535"},
+		{"serve port too high", []string{"hf-proxy", "--relay", "ws://a", "--port", "70000"}, "serve: --port must be an integer 0-65535"},
 	}
 	withEnv(t, map[string]string{})
 	for _, c := range cases {
@@ -137,11 +139,14 @@ func TestMainStubNotImplemented(t *testing.T) {
 		{"cross-seed"},
 		{"scrape", "--all"},
 		{"import", "openface"},
+		{"import", "6529"},
 		{"hf-import", "org/name"},
 		{"comment", "org/name", "--nsec", "nsec1x", "--content", "hi"},
 		{"seed-status", "org/name", "--nsec", "nsec1x"},
 		{"report", "org/name", "--nsec", "nsec1x", "--type", "spam"},
 		{"torznab", "--relay", "ws://a"},
+		{"serve", "--relay", "ws://a"},
+		{"hf-proxy", "--relay", "ws://a", "--port", "0"},
 		{"publish", "dir", "--nsec", "nsec1x"},
 	} {
 		_, err, _, _ := runMain(t, argv...)

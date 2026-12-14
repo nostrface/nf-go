@@ -33,12 +33,16 @@ type engineReport struct {
 }
 
 type downloadCommon struct {
-	ModelID    string          `json:"modelId"`
-	Type       nostr.ModelType `json:"type"`
-	Revision   string          `json:"revision,omitempty"`
-	InfoHash   string          `json:"infoHash"`
-	InfoHashV2 string          `json:"infoHashV2,omitempty"`
-	Magnet     string          `json:"magnet"`
+	ModelID     string          `json:"modelId"`
+	Type        nostr.ModelType `json:"type"`
+	Revision    string          `json:"revision,omitempty"`
+	InfoHash    string          `json:"infoHash"`
+	InfoHashV2  string          `json:"infoHashV2,omitempty"`
+	Magnet      string          `json:"magnet"`
+	Slice       string          `json:"slice,omitempty"`
+	TotalSlices int             `json:"totalSlices,omitempty"`
+	SliceFiles  int             `json:"sliceFiles,omitempty"`
+	SliceSize   int64           `json:"sliceSize,omitempty"`
 }
 
 type downloadOutput struct {
@@ -61,12 +65,15 @@ type needsTorrentOutput struct {
 }
 
 type downloadRunOpts struct {
-	EngineOpts      bt.EngineOptions
-	MetadataTimeout time.Duration
-	StallTimeout    time.Duration
-	SeedRatio       float64
-	SeedTime        time.Duration
-	InitialPeers    []string
+	EngineOpts       bt.EngineOptions
+	MetadataTimeout  time.Duration
+	StallTimeout     time.Duration
+	SeedRatio        float64
+	SeedTime         time.Duration
+	InitialPeers     []string
+	Slice            string
+	SliceTargetBytes int64
+	IPFSGateways     []string
 }
 
 func runPull(a *cli.ParsedArgs) (int, error) {
@@ -104,6 +111,7 @@ func runPull(a *cli.ParsedArgs) (int, error) {
 			StallTimeout:    stallTimeout,
 			SeedRatio:       seedRatio,
 			SeedTime:        seedTime,
+			Slice:           cli.Flag(a, "slice"),
 		}, os.Stdout)
 }
 
@@ -130,6 +138,37 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		return 1, nil
 	}
 
+	allSlices := nostr.PartitionModelSlices(selected.Files, opts.SliceTargetBytes)
+	var chosenSlice *nostr.ModelSlice
+	if opts.Slice != "" {
+		chosenSlice = nostr.FindSlice(allSlices, opts.Slice)
+		if chosenSlice == nil {
+			type sliceBrief struct {
+				ID    string `json:"id"`
+				Files int    `json:"files"`
+				Size  int64  `json:"size"`
+			}
+			avail := make([]sliceBrief, 0, len(allSlices))
+			for _, sl := range allSlices {
+				avail = append(avail, sliceBrief{ID: sl.ID, Files: len(sl.Files), Size: sl.TotalSize})
+			}
+			writeJSONCompact(w, struct {
+				OK              bool         `json:"ok"`
+				Error           string       `json:"error"`
+				AvailableSlices []sliceBrief `json:"availableSlices"`
+			}{
+				OK:              false,
+				Error:           fmt.Sprintf("unknown slice %q for %s (%d slice(s) available)", opts.Slice, modelID, len(allSlices)),
+				AvailableSlices: avail,
+			})
+			return 1, nil
+		}
+	}
+	targetFiles := selected.Files
+	if chosenSlice != nil {
+		targetFiles = chosenSlice.Files
+	}
+
 	common := downloadCommon{
 		ModelID:    modelID,
 		Type:       selected.Type,
@@ -137,6 +176,12 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		InfoHash:   selected.InfoHashHex,
 		InfoHashV2: selected.InfoHashV2,
 		Magnet:     magnetForEvent(selected),
+	}
+	if chosenSlice != nil {
+		common.Slice = chosenSlice.ID
+		common.TotalSlices = len(allSlices)
+		common.SliceFiles = len(chosenSlice.Files)
+		common.SliceSize = chosenSlice.TotalSize
 	}
 
 	dirAbs, err := filepath.Abs(dir)
@@ -149,11 +194,18 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 
 	var warnings []string
 	v1 := v1InfoHash(selected.InfoHashHex)
-	httpSeeds := selected.WebSeedEntries
+	httpSeeds := make([]nostr.WebSeed, 0, len(selected.WebSeedEntries)+len(selected.IPFSCIDs)*len(nostr.DefaultIPFSGateways))
+	httpSeeds = append(httpSeeds, selected.WebSeedEntries...)
+	for _, cid := range selected.IPFSCIDs {
+		for _, u := range nostr.IPFSGatewayURLs(cid, "", opts.IPFSGateways) {
+			httpSeeds = append(httpSeeds, nostr.WebSeed{URL: u, Flat: true})
+		}
+	}
 	allTrackers := mergeTrackers(selected.Trackers, trackers)
 
 	var eng *bt.Engine
 	var activeSeed *bt.SeedSession
+	var fetchedTorrentBytes []byte
 	defer func() {
 		if activeSeed != nil {
 			activeSeed.Stop()
@@ -163,9 +215,17 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		}
 	}()
 
-	results := make([]download.Result, 0, len(selected.Files))
-	for _, f := range selected.Files {
+	results := make([]download.Result, 0, len(targetFiles))
+	for _, f := range targetFiles {
 		results = append(results, download.Result{Name: f.Name, Status: download.StatusMissing, Expected: f.SHA256})
+	}
+
+	var selectFiles []string
+	if chosenSlice != nil {
+		selectFiles = make([]string, 0, len(chosenSlice.Files))
+		for _, f := range chosenSlice.Files {
+			selectFiles = append(selectFiles, f.Name)
+		}
 	}
 
 	engine := engineReport{Used: false}
@@ -192,6 +252,7 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 				Magnet:          common.Magnet,
 				Dir:             dirAbs,
 				Trackers:        allTrackers,
+				SelectFiles:     selectFiles,
 				Seed:            seed,
 				MetadataTimeout: metaTimeout,
 				StallTimeout:    stallTimeout,
@@ -212,10 +273,13 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 					Reason:     fres.Reason,
 					Error:      fres.Error,
 				}
+				if len(fres.TorrentBytes) > 0 {
+					fetchedTorrentBytes = fres.TorrentBytes
+				}
 				if fres.Session != nil {
 					activeSeed = fres.Session
 				}
-				verified := download.VerifyAgainstEvent(toDownloadFiles(selected.Files), dirAbs)
+				verified := download.VerifyAgainstEvent(toDownloadFiles(targetFiles), dirAbs)
 				for i, vr := range verified {
 					if vr.Status == download.StatusVerified {
 						vr.Source = "p2p"
@@ -231,11 +295,11 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		warnings = append(warnings, "event has no v1 infohash; BitTorrent engine skipped")
 	}
 
-	// Collect any files still missing or tampered for HTTP WebSeed fallback.
+	// Collect any files still missing or tampered for HTTP WebSeed/IPFS fallback.
 	var remaining []download.File
 	for _, r := range results {
 		if r.Status == download.StatusMissing || r.Status == download.StatusTampered {
-			for _, f := range selected.Files {
+			for _, f := range targetFiles {
 				if f.Name == r.Name {
 					remaining = append(remaining, download.File{Name: f.Name, Size: f.Size, Sha256: f.SHA256})
 					break
@@ -251,7 +315,7 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 					OK:                 true,
 					NeedsTorrentClient: true,
 					downloadCommon:     common,
-					Files:              selected.Files,
+					Files:              targetFiles,
 					Warnings:           warnings,
 					Reason:             "no web seeds published and P2P did not complete; use a torrent client with the magnet",
 				}
@@ -284,6 +348,11 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 	}
 
 	allVerified := download.AllVerified(results)
+	if !allVerified && activeSeed != nil {
+		// Never seed unverified bytes.
+		activeSeed.Stop()
+		activeSeed = nil
+	}
 	seeding := false
 	var sig <-chan os.Signal
 	if seed && allVerified && v1 != "" {
@@ -297,18 +366,28 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 				}
 			}
 			if eng != nil {
-				match, _, merr := matchSeedTorrent(dirAbs, selected, "", "", 0)
-				if merr != nil {
-					warnings = append(warnings, "cannot seed: "+merr.Error())
-				} else if match == nil {
-					warnings = append(warnings, "cannot seed: could not match event infohash for seeding")
-				} else if sess, serr := eng.Seed(context.Background(), match.Torrent, dirAbs, allTrackers, false); serr != nil {
-					warnings = append(warnings, "cannot seed: "+serr.Error())
-				} else if !sess.Complete() {
-					sess.Stop()
-					warnings = append(warnings, fmt.Sprintf("cannot seed: %d piece(s) failed verification", sess.Missing()))
-				} else {
-					activeSeed = sess
+				torrentBytes := fetchedTorrentBytes
+				if len(torrentBytes) == 0 && chosenSlice == nil {
+					match, _, merr := matchSeedTorrent(dirAbs, selected, "", "", 0)
+					if merr != nil {
+						warnings = append(warnings, "cannot seed: "+merr.Error())
+					} else if match == nil {
+						warnings = append(warnings, "cannot seed: could not match event infohash for seeding")
+					} else {
+						torrentBytes = match.Torrent
+					}
+				}
+				if len(torrentBytes) > 0 {
+					if sess, serr := eng.Seed(context.Background(), torrentBytes, dirAbs, allTrackers, chosenSlice != nil); serr != nil {
+						warnings = append(warnings, "cannot seed: "+serr.Error())
+					} else if !sess.Complete() {
+						sess.Stop()
+						warnings = append(warnings, fmt.Sprintf("cannot seed: %d piece(s) failed verification", sess.Missing()))
+					} else {
+						activeSeed = sess
+					}
+				} else if chosenSlice != nil {
+					warnings = append(warnings, fmt.Sprintf("slice %s verified on disk; connect to peers with full torrent metadata to seed partial pieces", chosenSlice.ID))
 				}
 			}
 		}

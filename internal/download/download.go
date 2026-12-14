@@ -204,7 +204,10 @@ func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opt
 	if err != nil {
 		return "", 0, err
 	}
-	written := existing
+	var written int64
+	if resume {
+		written = existing
+	}
 	buf := make([]byte, 32*1024)
 	for {
 		n, rerr := res.Body.Read(buf)
@@ -288,6 +291,11 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 			candidates = append(candidates, WebSeedFileUrls(w, f.Name, opts.TorrentName)...)
 		}
 		var lastErr string
+		type tamperedInfo struct {
+			size int64
+			url  string
+		}
+		var lastTampered *tamperedInfo
 		done := false
 		for _, u := range candidates {
 			status, size, err := DownloadFile(ctx, u, dest, f.Sha256, opts)
@@ -295,19 +303,35 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 				lastErr = err.Error()
 				continue
 			}
-			// download.ts:197-217 — downloadModelFiles sets no `source` field;
-			// the caller (runDownload) adds source:"http" only to verified
-			// results (download.ts:544).
-			results = append(results, Result{
-				Name: f.Name, Status: status, Size: size, Expected: f.Sha256, URL: u,
-			})
-			done = true
-			break
+			if status == StatusVerified {
+				// download.ts:197-217 — downloadModelFiles sets no `source` field;
+				// the caller (runDownload) adds source:"http" only to verified
+				// results (download.ts:544).
+				results = append(results, Result{
+					Name: f.Name, Status: status, Size: size, Expected: f.Sha256, URL: u,
+				})
+				done = true
+				break
+			}
+			// Mirror returned HTTP 200 with wrong bytes — discard and fail over to next WebSeed.
+			lastTampered = &tamperedInfo{size: size, url: u}
+			_ = os.Remove(dest)
 		}
 		if !done {
-			results = append(results, Result{
-				Name: f.Name, Status: StatusMissing, Expected: f.Sha256, Error: lastErr,
-			})
+			if lastTampered != nil {
+				results = append(results, Result{
+					Name:     f.Name,
+					Status:   StatusTampered,
+					Size:     lastTampered.size,
+					Expected: f.Sha256,
+					URL:      lastTampered.url,
+					Error:    "all webseed mirrors failed SHA-256 verification",
+				})
+			} else {
+				results = append(results, Result{
+					Name: f.Name, Status: StatusMissing, Expected: f.Sha256, Error: lastErr,
+				})
+			}
 		}
 	}
 	return results

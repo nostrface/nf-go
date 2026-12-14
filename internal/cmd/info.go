@@ -40,6 +40,7 @@ type infoOutput struct {
 	Files          []infoFileOut    `json:"files"`
 	WebSeeds       []string         `json:"webSeeds"`
 	WebSeedEntries []infoWebSeedOut `json:"webSeedEntries"`
+	IPFSCIDs       []string         `json:"ipfsCids,omitempty"`
 	Categories     []string         `json:"categories,omitempty"`
 	Description    string           `json:"description"`
 	Pubkey         string           `json:"pubkey"`
@@ -93,6 +94,7 @@ func runInfo(a *cli.ParsedArgs) (int, error) {
 		InfoHashV2:   latest.InfoHashV2,
 		Trackers:     latest.Trackers,
 		WebSeeds:     latest.WebSeeds,
+		IPFSCIDs:     latest.IPFSCIDs,
 		Description:  latest.Description,
 		Pubkey:       latest.Event.Pubkey,
 		CreatedAt:    latest.Event.CreatedAt,

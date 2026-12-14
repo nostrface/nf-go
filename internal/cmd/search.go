@@ -35,6 +35,7 @@ type searchHit struct {
 	InfoHashV2   string          `json:"infoHashV2,omitempty"`
 	Files        []searchFileOut `json:"files"`
 	WebSeeds     []string        `json:"webSeeds"`
+	IPFSCIDs     []string        `json:"ipfsCids,omitempty"`
 	Pubkey       string          `json:"pubkey"`
 	CreatedAt    int64           `json:"created_at"`
 }
@@ -85,6 +86,7 @@ func runSearch(a *cli.ParsedArgs) (int, error) {
 			InfoHash:     p.InfoHashHex,
 			InfoHashV2:   p.InfoHashV2,
 			WebSeeds:     p.WebSeeds,
+			IPFSCIDs:     p.IPFSCIDs,
 			Pubkey:       p.Event.Pubkey,
 			CreatedAt:    p.Event.CreatedAt,
 		}

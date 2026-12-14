@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nostrface/nf-go/internal/cli"
@@ -162,11 +161,7 @@ func pledgeFreeDiskBytes(dir string) int64 {
 		}
 		probe = parent
 	}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(probe, &st); err != nil {
-		return 0
-	}
-	return int64(st.Bavail) * int64(st.Bsize)
+	return statfsFreeBytes(probe)
 }
 
 // safeModelFolder mirrors safeModelFolder (pledge.ts:180).

@@ -10,25 +10,26 @@ import (
 // USAGE is the verbatim usage text from apps/cli/src/cli.ts.
 var USAGE = strings.Join([]string{
 	"usage (NostrFace CLI — https://nostrface.co):",
-	"  nf pull|download <org/name> --dir ./models [--revision sha] [--author npub]... [--relay ws://a | --relays a,b]",
+	"  nf pull|download <org/name> [--dir ./org/name] [--slice s00] [--revision sha] [--author npub]... [--relay ws://a | --relays a,b]",
 	"       [--no-p2p] [--no-dht] [--tracker url]... [--peer-timeout 15s] [--upload-limit 10M] [--download-limit 50M] [--bt-port 51413] [--max-conns 55] [--seed [--seed-ratio N] [--seed-time 1h]]",
 	"  nf run <org/name|infohash> [--dir ./models] [--runtime auto|llama-server|llama-cli|mlx-lm|vllm|ollama] [--file quant.gguf] [--port 8080] [--chat] [--dry-run] [-- <runtime args>]",
 	"  nf seed <dir> --id <org/name> [--torrent f.torrent] [--name N] [--piece-length N] [--upload-limit 10M] [--bt-port 51413] [--max-conns 55] [--seed-ratio N] [--seed-time 1h]",
 	"  nf seed-hf-cache [cacheDir] [--publish --nsec nsec1...] [--dry-run] [--filter substr] [--type model|dataset] [--limit N] [--upload-limit 10M] [--bt-port 51413] [--seed-ratio N] [--seed-time 1h]",
 	"  nf pledge [--disk 50G] [--upload-limit 5M] [--dir <path>] [--bt-port 51413] [--max-conns 40] [--yes] [--dry-run] [--reconfigure] [--startup | --no-startup] [--no-cross-seed] [--uninstall]",
 	"  nf cross-seed [--auto] [--dir <path>]... [--staging-dir <path>] [--dry-run] [--watch 30m | --daemon] [--filter substr] [--type model|dataset] [--limit N] [--upload-limit 10M] [--bt-port 51413] [--max-conns 55] [--seed-ratio N] [--seed-time 1h]",
-	"  nf publish <dir> --id org/name [--type model|dataset] [meta flags] [--tracker url]... [--no-default-trackers] [--relays ws://...] [--nsec nsec1...]",
+	"  nf publish <dir> --id org/name [--type model|dataset] [meta flags] [--ipfs <cid>]... [--tracker url]... [--no-default-trackers] [--relays ws://...] [--nsec nsec1...]",
 	"  nf search <query> [--relay ws://a | --relays a,b]",
 	"  nf info <org/model> [--relay ws://a | --relays a,b]",
 	"  nf verify --event-file ev.json --dir ./downloads",
 	"  nf scrape <org/name> | --all [--tracker url]... [--no-default-trackers] [--timeout 8s] [--publish --nsec nsec1...]",
 	"  nf hf-import <org/name> [--dataset] [--revision rev] [--out dir]",
-	"  nf import <openface|pirateface> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
+	"  nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
 	"  nf publish <dir> --from-hf <org/name> [--dataset] [meta flags]   (HF prefill + revision pin + flat webseed)",
 	"  nf comment <modelId> --content ... [--relay ws://a | --relays a,b]",
-	"  nf seed-status <modelId> [--seeding | --no-seeding] [--relay ws://a | --relays a,b]",
+	"  nf seed-status <modelId> [--slice s00]... [--seeding | --no-seeding] [--relay ws://a | --relays a,b]",
 	"  nf report <modelId> --type spam|mislabeled|malware|scam|other [--relay ws://a | --relays a,b]",
 	"  nf torznab --port 9117 --relay ws://a [--json]   (Torznab indexer at /api)",
+	"  nf serve|hf-proxy [--port 8765] [--cache-dir <path>] [--no-p2p] [--no-upstream] [--relay ws://...]   (local HF_ENDPOINT proxy)",
 }, "\n")
 
 // Hook runs the deeper logic of one subcommand after dispatch validation.
@@ -186,8 +187,8 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		if len(args.Positional) > 0 {
 			source = args.Positional[0]
 		}
-		if source != "openface" && source != "pirateface" {
-			return 0, errors.New("import: usage: ow import <openface|pirateface> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]")
+		if source != "openface" && source != "pirateface" && source != "6529" {
+			return 0, errors.New("import: usage: nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]")
 		}
 		if err := checkModelType(modelTypeFlag(args)); err != nil {
 			return 0, fmt.Errorf("import: --type %s", err.Error())
@@ -265,6 +266,30 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		}
 		if len(relays) == 0 {
 			return 0, errors.New("torznab: --relay ws://a or --relays a,b is required")
+		}
+	case "serve", "hf-proxy":
+		port := Flag(args, "port")
+		if port != "" {
+			n, ok := tsInt(port)
+			if !ok || n < 0 || n > 65535 {
+				return 0, errors.New("serve: --port must be an integer 0-65535")
+			}
+		}
+		relays := RelayList(args)
+		if len(relays) == 0 {
+			relays = envRelays()
+		}
+		if len(relays) == 0 {
+			return 0, errors.New("serve: --relay ws://a or --relays a,b is required")
+		}
+		if _, err := durationFlag(args, "peer-timeout"); err != nil {
+			return 0, err
+		}
+		if _, err := durationFlag(args, "stall-timeout"); err != nil {
+			return 0, err
+		}
+		if err := validateEngineOptions(args); err != nil {
+			return 0, err
 		}
 	case "pledge":
 		if d := Flag(args, "disk"); d != "" {

@@ -900,13 +900,6 @@ func fetchCrossSeedEvents(relays []string) []*nostr.ParsedModelEvent {
 // writeJSONErr prints one pretty JSON object and returns nil.
 func writeJSONErr(w io.Writer, v any) error { return writeJSON(w, v) }
 
-func fileDevInoKey(st os.FileInfo) string {
-	if si, ok := st.Sys().(*syscall.Stat_t); ok {
-		return fmt.Sprintf("%d:%d", uint64(si.Dev), uint64(si.Ino))
-	}
-	return "0:0"
-}
-
 // emitJSON prints one pretty JSON object to stdout and returns exit code 0.
 func emitJSON(v any) int {
 	_ = writeJSON(os.Stdout, v)

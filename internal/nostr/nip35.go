@@ -34,11 +34,83 @@ import (
 //	["sha256", name, hex]            repeatable, official SHA-256 per file
 //	["webseed", url, "flat"?]        repeatable web seeds; "flat" ⇒ file URL
 //	                                   is base + path (HF resolve layout)
+//	["ipfs", cid]                    optional repeatable IPFS root directory CID
+//	                                   (e.g. 6529-ai pins) for SHA-256-verified fallback
 //	["category", cat]                repeatable
 //	["seeders", n] ["leechers", n]   optional self-reported swarm stats
 
 // ModelEventKind is the NIP-35 model/dataset event kind.
 const ModelEventKind = 2003
+
+// DefaultIPFSGateways are public IPFS HTTP gateways used as SHA-256-verified
+// fallbacks when P2P and Hugging Face WebSeeds are unreachable.
+var DefaultIPFSGateways = []string{
+	"https://ipfs.orbitor.dev/ipfs/",
+	"https://ipfs.filebase.io/ipfs/",
+	"https://dweb.link/ipfs/",
+}
+
+var (
+	ipfsCIDv0Re = regexp.MustCompile(`^Qm[1-9A-HJ-NP-Za-km-z]{44}$`)
+	ipfsCIDv1Re = regexp.MustCompile(`(?i)^(?:bafy|bafk|k51)[a-z0-9]{20,}$`)
+)
+
+// IsValidIPFSCID reports whether raw is a syntactically valid CIDv0 or CIDv1.
+func IsValidIPFSCID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return ipfsCIDv0Re.MatchString(s) || ipfsCIDv1Re.MatchString(s)
+}
+
+func encodeURIComponent(s string) string {
+	const unreserved = "-_.!~*'()"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			strings.IndexByte(unreserved, c) >= 0 {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// IPFSGatewayURLs builds flat HTTP gateway URLs for an IPFS directory CID
+// (and optional relative path), mirroring packages/core/src/nip35.ts.
+func IPFSGatewayURLs(cid, relPath string, gateways []string) []string {
+	clean := strings.TrimSpace(cid)
+	if !IsValidIPFSCID(clean) {
+		return nil
+	}
+	if len(gateways) == 0 {
+		gateways = DefaultIPFSGateways
+	}
+	var suffix string
+	if relPath != "" {
+		rawParts := strings.Split(relPath, "/")
+		parts := make([]string, 0, len(rawParts))
+		for _, p := range rawParts {
+			if p != "" {
+				parts = append(parts, encodeURIComponent(p))
+			}
+		}
+		suffix = strings.Join(parts, "/")
+	}
+	out := make([]string, 0, len(gateways))
+	for _, gw := range gateways {
+		base := gw
+		if !strings.HasSuffix(base, "/") {
+			base += "/"
+		}
+		if suffix != "" {
+			out = append(out, base+clean+"/"+suffix)
+		} else {
+			out = append(out, base+clean+"/")
+		}
+	}
+	return out
+}
 
 // ModelType distinguishes models from datasets.
 type ModelType string
@@ -87,6 +159,7 @@ type ModelPublishInput struct {
 	Files             []ModelFile
 	WebSeeds          []string // BEP-19 web seeds (`["webseed", url]`)
 	FlatWebSeeds      []string // flat web seeds (`["webseed", url, "flat"]`)
+	IPFSCIDs          []string // optional IPFS root directory CIDs (`["ipfs", cid]`)
 	Categories        []string
 	Description       string
 	Seeders           *int64 // reported swarm stats, optional
@@ -177,6 +250,17 @@ func BuildModelTags(input ModelPublishInput) ([][]string, error) {
 	for _, ws := range input.FlatWebSeeds {
 		tags = append(tags, []string{"webseed", ws, "flat"})
 	}
+	seenIPFS := map[string]bool{}
+	for _, rawCID := range input.IPFSCIDs {
+		cid := strings.TrimSpace(rawCID)
+		if cid == "" || !IsValidIPFSCID(cid) {
+			return nil, fmt.Errorf("buildModelTags: invalid IPFS CID %q", rawCID)
+		}
+		if !seenIPFS[cid] {
+			seenIPFS[cid] = true
+			tags = append(tags, []string{"ipfs", cid})
+		}
+	}
 	for _, c := range input.Categories {
 		tags = append(tags, []string{"category", c})
 	}
@@ -246,6 +330,7 @@ type ParsedModelEvent struct {
 	Files         []ParsedModelFile
 	WebSeeds      []string // every web seed URL (flat and BEP-19), in tag order
 	WebSeedEntries []WebSeed
+	IPFSCIDs      []string // optional IPFS root directory CIDs from `["ipfs", "<cid>"]` tags
 	Categories    []string
 	Description   string
 }
@@ -352,6 +437,16 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		webSeeds = append(webSeeds, w.URL)
 	}
 
+	seenIPFS := map[string]bool{}
+	var ipfsCIDs []string
+	for _, t := range byTag("ipfs") {
+		cid := strings.TrimSpace(tagAt(t, 1))
+		if cid != "" && IsValidIPFSCID(cid) && !seenIPFS[cid] {
+			seenIPFS[cid] = true
+			ipfsCIDs = append(ipfsCIDs, cid)
+		}
+	}
+
 	// de-duplicated lowercase formats
 	seenFormat := map[string]bool{}
 	var formats []string
@@ -398,6 +493,7 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		Files:         files,
 		WebSeeds:      webSeeds,
 		WebSeedEntries: webSeedEntries,
+		IPFSCIDs:      ipfsCIDs,
 		Categories:    categories,
 		Description:   ev.Content,
 	}

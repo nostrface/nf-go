@@ -325,3 +325,45 @@ func TestDownloadFileTokenNotSentToForeignHost(t *testing.T) {
 		t.Fatal("Authorization header leaked to a non-HF host")
 	}
 }
+
+func TestDownloadModelFilesTamperedMirrorFailoverAndCleanup(t *testing.T) {
+	good := []byte("verified fallback bytes from ipfs gateway")
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("corrupt bytes from first mirror"))
+	}))
+	defer evilSrv.Close()
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(good)
+	}))
+	defer goodSrv.Close()
+
+	// 1. Fails over from tampered primary mirror to good fallback mirror
+	dir1 := t.TempDir()
+	res1 := DownloadModelFiles(context.Background(),
+		[]File{{Name: "weights.bin", Size: int64(len(good)), Sha256: sha256Hex(good)}},
+		[]WebSeed{
+			{URL: evilSrv.URL + "/", Flat: true},
+			{URL: goodSrv.URL + "/", Flat: true},
+		},
+		dir1, Options{})
+	if len(res1) != 1 || res1[0].Status != StatusVerified {
+		t.Fatalf("expected failover to good mirror, got %+v", res1)
+	}
+	got, err := os.ReadFile(filepath.Join(dir1, "weights.bin"))
+	if err != nil || string(got) != string(good) {
+		t.Fatalf("unexpected file bytes after failover: %q err=%v", got, err)
+	}
+
+	// 2. When all mirrors are tampered, returns StatusTampered and leaves NO corrupt file on disk
+	dir2 := t.TempDir()
+	res2 := DownloadModelFiles(context.Background(),
+		[]File{{Name: "weights.bin", Size: int64(len(good)), Sha256: sha256Hex(good)}},
+		[]WebSeed{{URL: evilSrv.URL + "/", Flat: true}},
+		dir2, Options{})
+	if len(res2) != 1 || res2[0].Status != StatusTampered {
+		t.Fatalf("expected StatusTampered, got %+v", res2)
+	}
+	if _, err := os.Stat(filepath.Join(dir2, "weights.bin")); !os.IsNotExist(err) {
+		t.Fatal("corrupt bytes must be removed when all mirrors fail SHA-256 verification")
+	}
+}

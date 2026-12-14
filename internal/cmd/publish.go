@@ -237,6 +237,9 @@ func runPublish(a *cli.ParsedArgs) (int, error) {
 	if title == "" && hf != nil {
 		title = hf.Title
 	}
+	if title == "" {
+		title = name
+	}
 	license := cli.Flag(a, "license")
 	if license == "" && hf != nil {
 		license = hf.License
@@ -301,6 +304,7 @@ func runPublish(a *cli.ParsedArgs) (int, error) {
 		Files:         pubFiles,
 		WebSeeds:      webSeeds,
 		FlatWebSeeds:  flatWebSeeds,
+		IPFSCIDs:      cli.FlagAll(a, "ipfs"),
 		Seeders:       seedersPtr,
 		Leechers:      leechersPtr,
 	}

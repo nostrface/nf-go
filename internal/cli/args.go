@@ -23,6 +23,7 @@ var defaultBooleanFlags = map[string]bool{
 	"no-hf-webseed":       true,
 	"no-p2p":              true,
 	"no-dht":              true,
+	"no-upstream":         true,
 	"seed":                true,
 	"all":                 true,
 	"publish":             true,
@@ -38,6 +39,7 @@ var defaultBooleanFlags = map[string]bool{
 	"no-startup":          true,
 	"no-cross-seed":       true,
 	"uninstall":           true,
+	"help":                true,
 }
 
 // ParseArgs mirrors apps/cli/src/args.ts parseArgs: supports `--flag value`,

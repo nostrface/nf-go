@@ -24,9 +24,10 @@ import (
 
 // Upstream catalog defaults (apps/cli/src/import.ts:26-28).
 const (
-	OpenFaceCatalogURL = "https://openface.co/api/v1/snapshot/catalog.jsonl"
-	PirateFaceBaseURL  = "https://pirateface.co"
-	DefaultTimeout     = 20 * time.Second
+	OpenFaceCatalogURL      = "https://openface.co/api/v1/snapshot/catalog.jsonl"
+	PirateFaceBaseURL       = "https://pirateface.co"
+	SixtyFive29RegistryBase = "https://raw.githubusercontent.com/6529-Collections/6529-ai/main/pins/registry"
+	DefaultTimeout          = 20 * time.Second
 )
 
 // Source identifies the import catalog origin.
@@ -36,6 +37,7 @@ type Source string
 const (
 	SourceOpenFace   Source = "openface"
 	SourcePirateFace Source = "pirateface"
+	Source6529       Source = "6529"
 )
 
 // Type is the neutral item kind (matches the CLI --type model|dataset).

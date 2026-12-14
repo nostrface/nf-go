@@ -1,24 +1,55 @@
 # nf-go — Go CLI for NostrFace
 
-Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching, SHA-256 verification, BEP-47/52 hybrid torrent packing (libtorrent, OpenFace, and PirateFace `PACKING_SPEC.md` v1), Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
+Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching, SHA-256 verification, BEP-47/52 hybrid torrent packing & slice seeding, local `HF_ENDPOINT` proxy (`nf serve`), IPFS fallback & 6529 pin enrichment, Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
 
 ## Build & Test
 
 ```bash
-go build -o nf ./cmd/nf
-go test ./...
+CGO_ENABLED=0 go build -o nf ./cmd/nf
+go vet ./...
+go test -race ./...
 ```
 
 ## Features
 
 - **Native BitTorrent P2P Engine (`internal/bt/engine.go`):** Powered by `github.com/anacrolix/torrent` (TCP, uTP, DHT, trackers, upload/download rate caps) with a virtual BEP-47 `.pad/*` chunk store (zero `.pad/` files written to disk).
+- **Local `HF_ENDPOINT` Proxy (`nf serve` / `nf hf-proxy`):**
+  - Drop-in local Hugging Face Hub mirror (`export HF_ENDPOINT=http://127.0.0.1:8765`) for `transformers`, `huggingface_hub`, `vllm`, and `diffusers`.
+  - Serves `/health`, `/api/{models|datasets}/{org}/{repo}`, `/api/{models|datasets}/{org}/{repo}/tree/{rev}`, and `HEAD`/`GET` resolve endpoints with `206 Range` support.
+  - Fetches missing files via P2P, WebSeeds, or IPFS gateways, verifies SHA-256 against signed Nostr `kind:2003` events (returns `502` on mismatch and never caches corrupt bytes), rejects path traversal, and optionally proxies unindexed repos upstream (`--no-upstream` to disable).
+- **BEP-47/52 Piece-Aligned Slice Seeding (`--slice`):**
+  - Deterministically partitions large models into ~8 GiB piece-aligned slices (`s00`, `s01`, …) so small-disk nodes can pull and seed partial models cleanly.
+  - `nf pull <org>/<repo> --slice s00 --seed` downloads, verifies, and seeds only the files in slice `s00`.
+  - `nf seed-status <org>/<repo> --slice s00` publishes signed Nostr `kind:2005` `["slice", "s00"]` coverage announcements.
+- **IPFS Fallback & `6529` Pin Enrichment:**
+  - `nf publish <dir> --id <org>/<repo> --ipfs <cid>` attaches repeatable `["ipfs", "<cid>"]` tags to signed `kind:2003` events (surfaced as `ipfsCids` in `search` and `info`).
+  - `nf pull` and `nf serve` automatically fall back to SHA-256-verified public IPFS gateways after WebSeeds when `ipfs` tags are present.
+  - `nf import 6529` scans the `6529-Collections/6529-ai` pin registry and strictly enriches matching `kind:2003` events via exact `(repo + revision)` or full weight-shard SHA-256 coverage (never false-matching on shared `tokenizer.json` or partial shards).
 - **Audited Constant-Time Crypto (`internal/nostr/schnorr.go`):** BIP-340 Schnorr signing and verification via `github.com/btcsuite/btcd/btcec/v2/schnorr`.
 - **Full Packing & Cross-Seeding Parity (`internal/bt`, `internal/cmd`):**
   - BEP-52 hybrid v1+v2 torrents, PirateFace `PACKING_SPEC.md` v1 indexed `.pad/<n>-<len>`, OpenFace & PirateFace piece-length ladders, and single-file multi-file fallback.
   - Zero-duplication `nf cross-seed` across Hugging Face, Ollama, LM Studio, ModelScope, and OpenAgents (`~/.openagents/models`), with persistent `(dev:ino:size:mtime)` hash caching, failed-swarm memoization, and `.nostrface.torrent` caching.
   - `nf pledge` autopilot community seeder with disk/bandwidth caps and systemd/launchd autostart.
-  - `nf pull <org>/<repo> --seed` (defaults to `./<org>/<repo>`) with P2P-first fetch and automatic SHA-256-verified HTTPS WebSeed fallback.
 - **Torznab & Relay Tooling (`internal/torznab`, `internal/scrape`, `internal/hf`, `internal/catalog`):** Drop-in Prowlarr/Jackett Torznab feed, UDP/HTTP tracker scraping, HF repo importing, and NIP-01 relay queries.
+
+## Quick Examples
+
+```bash
+# Start local HF_ENDPOINT proxy (127.0.0.1:8765)
+nf serve --port 8765
+
+# Pull & seed a single 8 GiB piece-aligned slice
+nf pull deepseek-ai/DeepSeek-R1 --slice s00 --seed
+
+# Announce slice seeding status on Nostr (kind:2005)
+nf seed-status deepseek-ai/DeepSeek-R1 --slice s00 --nsec nsec1...
+
+# Publish a model with an IPFS root directory CID fallback
+nf publish ./my-model --id org/my-model --ipfs bafybeig... --nsec nsec1...
+
+# Dry-run 6529 IPFS pin enrichment against configured relays
+nf import 6529 --dry-run
+```
 
 ## License
 

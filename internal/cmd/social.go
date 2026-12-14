@@ -136,7 +136,7 @@ func runComment(a *cli.ParsedArgs) (int, error) {
 	})
 }
 
-// runSeedStatus implements `ow seed-status <modelId>`: kind-2005 seeding
+// runSeedStatus implements `nf seed-status <modelId> [--slice s00]...`: kind-2005 seeding
 // status (social.ts runSeedStatus).
 func runSeedStatus(a *cli.ParsedArgs) (int, error) {
 	model, modelID, err := resolveSocialModel(a)
@@ -150,19 +150,37 @@ func runSeedStatus(a *cli.ParsedArgs) (int, error) {
 	if cli.HasFlag(a, "no-seeding") {
 		seeding = false
 	}
+	var sliceIDs []string
+	seenSlices := map[string]bool{}
+	for _, raw := range cli.FlagAll(a, "slice") {
+		norm, ok := nostr.NormalizeSliceID(raw)
+		if !ok || seenSlices[norm] {
+			continue
+		}
+		seenSlices[norm] = true
+		sliceIDs = append(sliceIDs, norm)
+	}
 	content := cli.Flag(a, "content")
 	if !cli.HasFlag(a, "content") {
 		if seeding {
-			content = "seeding"
+			if len(sliceIDs) > 0 {
+				content = "seeding slices " + strings.Join(sliceIDs, ",")
+			} else {
+				content = "seeding"
+			}
 		} else {
 			content = "stopped"
 		}
 	}
-	event, err := signSocialEvent(seedStatusKind, [][]string{
+	tags := [][]string{
 		{"x", model.InfoHashHex},
 		{"t", modelID},
 		{"e", model.Event.ID},
-	}, content, socialNsec(a))
+	}
+	for _, sid := range sliceIDs {
+		tags = append(tags, []string{"slice", sid})
+	}
+	event, err := signSocialEvent(seedStatusKind, tags, content, socialNsec(a))
 	if err != nil {
 		return 0, err
 	}

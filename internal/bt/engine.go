@@ -340,6 +340,23 @@ func (e *Engine) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, er
 				f.Download()
 			}
 		}
+		if len(selected) == 0 {
+			var rawTorrent []byte
+			var buf bytes.Buffer
+			mi := t.Metainfo()
+			if err := mi.Write(&buf); err == nil {
+				rawTorrent = buf.Bytes()
+			}
+			res := &FetchResult{
+				InfoHash:     t.InfoHash().HexString(),
+				Name:         t.Name(),
+				Complete:     false,
+				Reason:       "no-matching-files",
+				TorrentBytes: rawTorrent,
+			}
+			t.Drop()
+			return res, nil
+		}
 	} else {
 		for _, f := range t.Files() {
 			if isPadRelPath(fileRelPath(f)) {
@@ -378,12 +395,19 @@ func (e *Engine) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, er
 				lastBytes = cur
 				lastChange = time.Now()
 			} else if time.Since(lastChange) > stallTimeout {
+				var rawTorrent []byte
+				var buf bytes.Buffer
+				mi := t.Metainfo()
+				if err := mi.Write(&buf); err == nil {
+					rawTorrent = buf.Bytes()
+				}
 				st := t.Stats()
 				res := &FetchResult{
-					InfoHash: t.InfoHash().HexString(),
-					Name:     t.Name(),
-					Complete: false,
-					Reason:   "stalled",
+					InfoHash:     t.InfoHash().HexString(),
+					Name:         t.Name(),
+					Complete:     false,
+					Reason:       "stalled",
+					TorrentBytes: rawTorrent,
 					Stats: EngineStats{
 						Downloaded: cur,
 						Total:      t.Length(),
