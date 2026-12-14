@@ -1,0 +1,12 @@
+# Binaries
+/nf
+/nostrface
+*.exe
+*.test
+*.out
+
+# Build & editor artifacts
+dist/
+.DS_Store
+.idea/
+.vscode/

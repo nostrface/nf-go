@@ -1,0 +1,54 @@
+// Command nostrface is the Go replica of the nostrface CLI.
+//
+// Every command prints exactly one pretty-printed JSON document on stdout;
+// progress/warnings go to stderr. On error, {"ok":false,"error":"..."} is
+// printed on stdout and the message on stderr, exiting 1. EPIPE on stdout
+// exits 0.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"syscall"
+
+	"github.com/nostrface/nf-go/internal/cli"
+
+	// internal/cmd registers the subcommand stubs.
+	_ "github.com/nostrface/nf-go/internal/cmd"
+)
+
+type errOut struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
+func main() {
+	code, err := cli.Main(os.Args[1:], os.Stdout, os.Stderr)
+	if err != nil {
+		if writeErr := writeJSON(os.Stdout, errOut{OK: false, Error: err.Error()}); writeErr != nil {
+			if isEPIPE(writeErr) {
+				os.Exit(0)
+			}
+		}
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+
+// writeJSON prints one pretty-printed JSON object plus a newline.
+func writeJSON(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", string(b))
+	return err
+}
+
+func isEPIPE(err error) bool {
+	return errors.Is(err, syscall.EPIPE)
+}

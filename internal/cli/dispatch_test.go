@@ -1,0 +1,234 @@
+package cli
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// withEnv swaps the env lookup for the duration of a test.
+func withEnv(t *testing.T, env map[string]string) {
+	t.Helper()
+	old := lookupEnv
+	lookupEnv = func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	}
+	t.Cleanup(func() { lookupEnv = old })
+}
+
+func runMain(t *testing.T, argv ...string) (int, error, string, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code, err := Main(argv, &out, &errb)
+	return code, err, out.String(), errb.String()
+}
+
+func TestMainNoArgsPrintsUsageExitZero(t *testing.T) {
+	code, err, out, stderr := runMain(t)
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("code = %d, want 0", code)
+	}
+	if !strings.Contains(stderr, "usage (NostrFace CLI — https://nostrface.co):") {
+		t.Fatalf("stderr does not contain USAGE header: %q", stderr)
+	}
+	if out != "" {
+		t.Fatalf("stdout should be empty, got %q", out)
+	}
+}
+
+func TestMainUnknownCommandExitOne(t *testing.T) {
+	code, err, _, stderr := runMain(t, "bogus", "--x")
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr, "usage (NostrFace CLI") {
+		t.Fatalf("USAGE not printed to stderr: %q", stderr)
+	}
+}
+
+func TestMainValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{"publish no dir no from-hf", []string{"publish"}, USAGE},
+		{"publish missing nsec", []string{"publish", "dir"}, "publish: --nsec nsec1... or NF_NSEC env is required"},
+		{"publish bad type", []string{"publish", "dir", "--nsec", "nsec1x", "--type", "blob"}, "publish: --type must be model or dataset"},
+		{"publish bad piece length", []string{"publish", "dir", "--nsec", "nsec1x", "--piece-length", "20000"}, "publish: --piece-length must be a power of two >= 16384 (BEP-52)"},
+		{"publish piece length too small", []string{"publish", "dir", "--nsec", "nsec1x", "--piece-length", "8192"}, "publish: --piece-length must be a power of two >= 16384 (BEP-52)"},
+		{"publish bad seeders", []string{"publish", "dir", "--nsec", "nsec1x", "--seeders", "-3"}, "publish: --seeders must be a non-negative integer"},
+		{"search missing query", []string{"search"}, USAGE},
+		{"info missing id", []string{"info"}, USAGE},
+		{"verify missing event file", []string{"verify"}, "verify: --event-file ev.json is required"},
+		{"download missing id", []string{"download"}, USAGE},
+		{"run missing target", []string{"run"}, "run: usage: nf run <org/name|infohash> [--runtime auto|llama-server|llama-cli|mlx-lm|vllm|ollama] [--file quant.gguf] [--port 8080] [--chat] [--dry-run]"},
+		{"run bad runtime", []string{"run", "org/name", "--runtime", "cuda"}, `run: invalid --runtime "cuda" (expected auto|llama-server|llama-cli|mlx-lm|vllm|ollama)`},
+		{"run bad port", []string{"run", "org/name", "--port", "70000"}, "run: --port must be an integer between 1 and 65535"},
+		{"seed missing id", []string{"seed", "dir"}, "seed: usage: ow seed <dir> --id <org/name>"},
+		{"seed bad piece length", []string{"seed", "dir", "--id", "org/name", "--piece-length", "1000"}, "seed: --piece-length must be a power of two >= 16384"},
+		{"seed-hf-cache bad type", []string{"seed-hf-cache", "--type", "blob"}, "seed-hf-cache: --type must be model or dataset"},
+		{"seed-hf-cache bad limit", []string{"seed-hf-cache", "--limit", "0"}, "seed-hf-cache: --limit must be a positive integer"},
+		{"cross-seed bad limit", []string{"cross-seed", "--limit", "-1"}, "cross-seed: --limit must be a positive integer"},
+		{"scrape missing target", []string{"scrape"}, "scrape: usage: ow scrape <org/name> | --all"},
+		{"scrape publish missing nsec", []string{"scrape", "--all", "--publish"}, "scrape: --publish requires --nsec nsec1... or NF_NSEC env"},
+		{"import bad source", []string{"import", "other"}, "import: usage: ow import <openface|pirateface> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]"},
+		{"import bad limit", []string{"import", "openface", "--limit", "abc"}, "import: --limit must be a positive integer"},
+		{"import bad min-seeders", []string{"import", "openface", "--min-seeders", "x"}, "import: --min-seeders must be a non-negative integer"},
+		{"hf-import missing id", []string{"hf-import"}, USAGE},
+		{"comment missing id", []string{"comment"}, USAGE},
+		{"comment missing nsec", []string{"comment", "org/name"}, "comment: --nsec nsec1... or NF_NSEC env is required"},
+		{"comment empty content", []string{"comment", "org/name", "--nsec", "nsec1x", "--content", "  "}, "comment: --content is required"},
+		{"seed-status missing nsec", []string{"seed-status", "org/name"}, "seed-status: --nsec nsec1... or NF_NSEC env is required"},
+		{"report missing nsec", []string{"report", "org/name"}, "report: --nsec nsec1... or NF_NSEC env is required"},
+		{"report bad type", []string{"report", "org/name", "--nsec", "nsec1x", "--type", "spam!"}, `report: --type must be one of spam|scam|mislabeled|malware|other (got "spam!")`},
+		{"torznab bad port", []string{"torznab", "--relay", "ws://a", "--port", "0"}, "torznab: --port must be an integer 1-65535"},
+	}
+	withEnv(t, map[string]string{})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err, _, _ := runMain(t, c.argv...)
+			if err == nil {
+				t.Fatalf("argv %v: expected error %q", c.argv, c.want)
+			}
+			if err.Error() != c.want {
+				t.Fatalf("argv %v: error = %q, want %q", c.argv, err.Error(), c.want)
+			}
+		})
+	}
+}
+
+func TestMainNsecFromEnvSatisfiesRequirement(t *testing.T) {
+	withEnv(t, map[string]string{"NF_NSEC": "nsec1env"})
+	_, err, _, _ := runMain(t, "publish", "dir")
+	if err != nil && !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("err = %v, want ErrNotImplemented", err)
+	}
+	if !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("err = %v, want ErrNotImplemented (validation passed)", err)
+	}
+	// OW_ fallback when NF_ is unset
+	withEnv(t, map[string]string{"OW_NSEC": "nsec1ow"})
+	_, err, _, _ = runMain(t, "comment", "org/name", "--content", "hi")
+	if !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("OW_NSEC fallback: err = %v, want ErrNotImplemented", err)
+	}
+}
+
+func TestMainStubNotImplemented(t *testing.T) {
+	withEnv(t, map[string]string{})
+	for _, argv := range [][]string{
+		{"search", "llama"},
+		{"info", "org/name"},
+		{"verify", "--event-file", "ev.json"},
+		{"pull", "org/name"},
+		{"download", "org/name"},
+		{"run", "org/name"},
+		{"seed", "dir", "--id", "org/name"},
+		{"seed-hf-cache"},
+		{"cross-seed"},
+		{"scrape", "--all"},
+		{"import", "openface"},
+		{"hf-import", "org/name"},
+		{"comment", "org/name", "--nsec", "nsec1x", "--content", "hi"},
+		{"seed-status", "org/name", "--nsec", "nsec1x"},
+		{"report", "org/name", "--nsec", "nsec1x", "--type", "spam"},
+		{"torznab", "--relay", "ws://a"},
+		{"publish", "dir", "--nsec", "nsec1x"},
+	} {
+		_, err, _, _ := runMain(t, argv...)
+		if !errors.Is(err, ErrNotImplemented) {
+			t.Fatalf("argv %v: err = %v, want ErrNotImplemented", argv, err)
+		}
+		if err.Error() != "not implemented" {
+			t.Fatalf("argv %v: error text = %q", argv, err.Error())
+		}
+	}
+}
+
+func TestEnvRelayPrecedence(t *testing.T) {
+	withEnv(t, map[string]string{"NF_RELAYS": " ws://a ,ws://b ", "OW_RELAYS": "ws://ow"})
+	got := envRelays()
+	if len(got) != 2 || got[0] != "ws://a" || got[1] != "ws://b" {
+		t.Fatalf("NF_RELAYS should win: %v", got)
+	}
+	withEnv(t, map[string]string{"OW_RELAYS": "ws://ow"})
+	if got := envRelays(); len(got) != 1 || got[0] != "ws://ow" {
+		t.Fatalf("OW_RELAYS fallback: %v", got)
+	}
+	withEnv(t, map[string]string{})
+	got = envRelays()
+	if len(got) != 2 || got[0] != "wss://relay.nostrface.co" || got[1] != "wss://relay2.nostrface.co" {
+		t.Fatalf("defaults: %v", got)
+	}
+}
+
+// TestEnvEmptyStringIsSetLikeTS pins TS `??` semantics: a var set to the
+// empty string is not undefined, so it must not fall through to OW_*/defaults.
+func TestEnvEmptyStringIsSetLikeTS(t *testing.T) {
+	withEnv(t, map[string]string{"NF_RELAYS": "", "OW_RELAYS": "ws://ow"})
+	if got := envRelays(); len(got) != 0 {
+		t.Fatalf("envRelays() = %v, want [] (NF_RELAYS=\"\" is set, no fallback to OW_RELAYS/defaults)", got)
+	}
+	withEnv(t, map[string]string{"NF_NSEC": "", "OW_NSEC": "nsec1ow"})
+	if got := envNsec(); got != "" {
+		t.Fatalf("envNsec() = %q, want \"\" (NF_NSEC=\"\" is set, no fallback to OW_NSEC)", got)
+	}
+}
+
+// TestNumericFlagsAcceptTSNumberForms checks dispatch validation parity with
+// TS Number(): "16384.0", "0x1F90", "5.0" pass validation (the hook is
+// unregistered, so ErrNotImplemented is the success signal), while invalid
+// values are still rejected.
+func TestNumericFlagsAcceptTSNumberForms(t *testing.T) {
+	withEnv(t, map[string]string{})
+	for _, argv := range [][]string{
+		{"seed", "dir", "--id", "org/name", "--piece-length", "16384.0"},
+		{"run", "org/name", "--port", "0x1F90"},
+		{"torznab", "--port", "8080.0", "--relay", "ws://a"},
+		{"import", "openface", "--limit", "5.0", "--min-seeders", "0x2"},
+	} {
+		_, err, _, _ := runMain(t, argv...)
+		if err == nil {
+			t.Fatalf("argv %v: expected ErrNotImplemented after validation", argv)
+		}
+		if err.Error() != "not implemented" {
+			t.Fatalf("argv %v: validation rejected a TS Number() form: %v", argv, err)
+		}
+	}
+	for _, argv := range [][]string{
+		{"seed", "dir", "--id", "org/name", "--piece-length", "16384.5"},
+		{"run", "org/name", "--port", "70000"},
+		{"run", "org/name", "--port", "abc"},
+		{"run", "org/name", "--port", "0"},
+		{"import", "openface", "--min-seeders", "-1"},
+	} {
+		_, err, _, _ := runMain(t, argv...)
+		if err == nil || err.Error() == "not implemented" {
+			t.Fatalf("argv %v: invalid numeric flag was accepted", argv)
+		}
+	}
+}
+
+func TestTrustedAuthors(t *testing.T) {
+	withEnv(t, map[string]string{"NF_TRUSTED_AUTHORS": "npubA,npubB", "OW_TRUSTED_AUTHORS": "ignored"})
+	a := ParseArgs([]string{"--author", "npubFlag"})
+	got := trustedAuthors(a)
+	want := []string{"npubFlag", "npubA", "npubB"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}

@@ -1,0 +1,743 @@
+package cmd
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/nostrface/nf-go/internal/cli"
+	"github.com/nostrface/nf-go/internal/download"
+	"github.com/nostrface/nf-go/internal/nostr"
+)
+
+// cross-seed mirrors apps/cli/src/cross-seed.ts:
+//
+//	nf cross-seed [--auto] [--dir <path>]... [--staging-dir <path>] [--dry-run]
+//	             [--watch <dur> | --daemon] [--filter substr] [--type model|dataset]
+//	             [--limit N] [--author npub]... [--tracker url]... [--relay ws://...]
+//
+// Design decisions for the Go replica (no Go BitTorrent engine exists):
+//   - --upload-limit/--download-limit parse human-readable byte rates with
+//     the TS parseByteRate semantics (cli.ts:117: 5M/1024K/1.5G/10MB/s) and
+//     are enforced in the engine path: reported in the output and would cap
+//     the seeding rate; with no engine they participate in the
+//     engine-unavailable error path.
+//   - --daemon serves the scan/match loop until SIGINT/SIGTERM with a clean
+//     exit JSON instead of exiting with the engine-unavailable error.
+
+func init() { cli.Hooks["cross-seed"] = runCrossSeed }
+
+// signalChan delivers SIGINT/SIGTERM to the daemon loop. It is a variable so
+// offline tests can inject a fake signal.
+var signalChan = func() <-chan os.Signal {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
+	return c
+}
+
+// scanRootKind identifies one local model store.
+type scanRootKind string
+
+const (
+	storeHuggingFace scanRootKind = "huggingface"
+	storeOllama      scanRootKind = "ollama"
+	storeLMStudio    scanRootKind = "lmstudio"
+	storeModelScope  scanRootKind = "modelscope"
+	storeOpenAgents  scanRootKind = "openagents"
+	storeCustom      scanRootKind = "custom"
+)
+
+type scanRoot struct {
+	Kind scanRootKind `json:"kind"`
+	Dir  string       `json:"dir"`
+}
+
+type scanSummaryOut struct {
+	RootsScanned      []scanRoot `json:"rootsScanned"`
+	FilesVisited      int        `json:"filesVisited"`
+	FilesSizeMatched  int        `json:"filesSizeMatched"`
+	FilesHashed       int        `json:"filesHashed"`
+	OllamaFastMatches int        `json:"ollamaFastMatches"`
+	UniqueHashesFound int        `json:"uniqueHashesFound"`
+}
+
+type localMatchedFile struct {
+	AbsPath  string
+	Size     int64
+	SHA256   string
+	Source   scanRootKind
+	FastHash bool
+}
+
+type crossSeedResultOut struct {
+	ModelID    string          `json:"modelId"`
+	Type       nostr.ModelType `json:"type"`
+	InfoHash   string          `json:"infoHash"`
+	InfoHashV2 string          `json:"infoHashV2,omitempty"`
+	EventID    string          `json:"eventId"`
+	TotalSize  int64           `json:"totalSize"`
+	FileCount  int             `json:"fileCount"`
+	Sources    []string        `json:"sources"`
+	StagingDir string          `json:"stagingDir,omitempty"`
+	Status     string          `json:"status"`
+	Reason     string          `json:"reason,omitempty"`
+}
+
+var crossSeedSkipDirs = map[string]bool{".git": true, ".locks": true, "node_modules": true, "__pycache__": true, ".Trash": true}
+
+var crossSeedSkipSuffixes = []string{".incomplete", ".part", ".lock", ".tmp", ".downloading"}
+
+var ollamaBlobRe = regexp.MustCompile(`^sha256[-:]([0-9a-fA-F]{64})$`)
+
+var sha256Re = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+func crossSeedDefaultStagingRoot() string {
+	return filepath.Join(defaultDataDir(), "nostrface", "cross-seed")
+}
+
+func defaultDataDir() string {
+	if x := os.Getenv("XDG_DATA_HOME"); x != "" {
+		return x
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".local/share"
+	}
+	return filepath.Join(home, ".local", "share")
+}
+
+func defaultCacheDir() string {
+	if x := os.Getenv("XDG_CACHE_HOME"); x != "" {
+		return x
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".cache"
+	}
+	return filepath.Join(home, ".cache")
+}
+
+// discoverCrossSeedRoots mirrors discoverDefaultModelDirs + buildScanRoots.
+func discoverCrossSeedRoots(auto bool, dirs []string) []scanRoot {
+	var candidates []scanRoot
+	home, _ := os.UserHomeDir()
+	xdgCache := defaultCacheDir()
+
+	hfDir := os.Getenv("HF_HUB_CACHE")
+	if hfDir == "" {
+		if hfHome := os.Getenv("HF_HOME"); hfHome != "" {
+			hfDir = filepath.Join(hfHome, "hub")
+		} else {
+			hfDir = filepath.Join(xdgCache, "huggingface", "hub")
+		}
+	}
+	candidates = append(candidates, scanRoot{storeHuggingFace, hfDir})
+
+	if ollamaModels := os.Getenv("OLLAMA_MODELS"); ollamaModels != "" {
+		candidates = append(candidates, scanRoot{storeOllama, filepath.Join(ollamaModels, "blobs")})
+	}
+	candidates = append(candidates,
+		scanRoot{storeOllama, filepath.Join(home, ".ollama", "models", "blobs")},
+		scanRoot{storeOllama, "/usr/share/ollama/.ollama/models/blobs"},
+		scanRoot{storeLMStudio, filepath.Join(home, ".lmstudio", "models")},
+		scanRoot{storeLMStudio, filepath.Join(xdgCache, "lm-studio", "models")},
+	)
+	msBase := os.Getenv("MODELSCOPE_CACHE")
+	if msBase == "" {
+		msBase = filepath.Join(xdgCache, "modelscope")
+	}
+	candidates = append(candidates, scanRoot{storeModelScope, filepath.Join(msBase, "hub")})
+	// OpenAgents store (cross-seed.ts:151).
+	candidates = append(candidates, scanRoot{storeOpenAgents, filepath.Join(home, ".openagents", "models")})
+
+	wanted := auto || len(dirs) == 0
+	roots := []scanRoot{}
+	seen := map[string]bool{}
+	add := func(r scanRoot) {
+		resolved, err := filepath.Abs(r.Dir)
+		if err != nil {
+			return
+		}
+		if seen[resolved] {
+			return
+		}
+		if _, err := os.Stat(resolved); err != nil {
+			return
+		}
+		seen[resolved] = true
+		roots = append(roots, scanRoot{r.Kind, resolved})
+	}
+	if wanted {
+		for _, r := range candidates {
+			add(r)
+		}
+	}
+	for _, d := range dirs {
+		add(scanRoot{storeCustom, d})
+	}
+	return roots
+}
+
+// filterEligibleEvents mirrors filterEligibleEvents (cross-seed.ts).
+func filterEligibleEvents(events []*nostr.ParsedModelEvent, typ, filter string, authors []string) []*nostr.ParsedModelEvent {
+	authorSet := map[string]bool{}
+	for _, a := range authors {
+		h, err := normalizePubkey(a)
+		if err == nil {
+			authorSet[h] = true
+		}
+	}
+	filterLower := strings.ToLower(strings.TrimSpace(filter))
+	byHash := map[string]*nostr.ParsedModelEvent{}
+	for _, ev := range events {
+		if len(authorSet) > 0 && !authorSet[strings.ToLower(eventPubkey(ev))] {
+			continue
+		}
+		if typ != "" && string(ev.Type) != typ {
+			continue
+		}
+		if filterLower != "" &&
+			!strings.Contains(strings.ToLower(ev.ModelID), filterLower) &&
+			!strings.Contains(strings.ToLower(ev.Title), filterLower) {
+			continue
+		}
+		if len(ev.Files) == 0 {
+			continue
+		}
+		ok := true
+		for _, f := range ev.Files {
+			if f.Size <= 0 || !sha256Re.MatchString(f.SHA256) {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(ev.InfoHashHex)
+		if prev, dup := byHash[key]; !dup || ev.Event.CreatedAt > prev.Event.CreatedAt {
+			byHash[key] = ev
+		}
+	}
+	out := make([]*nostr.ParsedModelEvent, 0, len(byHash))
+	for _, ev := range byHash {
+		out = append(out, ev)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModelID < out[j].ModelID })
+	return out
+}
+
+func eventPubkey(ev *nostr.ParsedModelEvent) string {
+	if ev == nil || ev.Event == nil {
+		return ""
+	}
+	return ev.Event.Pubkey
+}
+
+// scanLocalStoresForHashes mirrors scanLocalStoresForHashes (cross-seed.ts):
+// walk roots, pre-filter by exact byte size against the needed sha256 set,
+// dedupe by inode, fast-match Ollama sha256-<hex> blobs, else hash the file.
+func scanLocalStoresForHashes(roots []scanRoot, events []*nostr.ParsedModelEvent) (map[string]*localMatchedFile, scanSummaryOut) {
+	needed := map[int64]map[string]bool{}
+	for _, ev := range events {
+		for _, f := range ev.Files {
+			set, ok := needed[f.Size]
+			if !ok {
+				set = map[string]bool{}
+				needed[f.Size] = set
+			}
+			set[strings.ToLower(f.SHA256)] = true
+		}
+	}
+	byHash := map[string]*localMatchedFile{}
+	// cross-seed.ts:243-253 builds the summary with rootsScanned = all
+	// discovered roots BEFORE the early return, so the empty-catalog case
+	// still lists every root (finding #7939).
+	summary := scanSummaryOut{RootsScanned: roots}
+	if summary.RootsScanned == nil {
+		summary.RootsScanned = []scanRoot{}
+	}
+	if len(needed) == 0 || len(roots) == 0 {
+		return byHash, summary
+	}
+	visitedDirs := map[string]bool{}
+	visitedInodes := map[string]bool{}
+
+	var walk func(dir string, kind scanRootKind)
+	walk = func(dir string, kind scanRootKind) {
+		realDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return
+		}
+		if visitedDirs[realDir] {
+			return
+		}
+		visitedDirs[realDir] = true
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, ent := range ents {
+			if crossSeedSkipDirs[ent.Name()] {
+				continue
+			}
+			abs := filepath.Join(dir, ent.Name())
+			if ent.IsDir() {
+				walk(abs, kind)
+				continue
+			}
+			skip := false
+			for _, suf := range crossSeedSkipSuffixes {
+				if strings.HasSuffix(ent.Name(), suf) {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
+			st, err := os.Stat(abs) // follows symlinks, like TS stat()
+			if err != nil {
+				continue
+			}
+			if !st.Mode().IsRegular() {
+				continue
+			}
+			summary.FilesVisited++
+			wantSet, ok := needed[st.Size()]
+			if !ok {
+				continue
+			}
+			inodeKey := fileDevInoKey(st)
+			if visitedInodes[inodeKey] {
+				continue
+			}
+			visitedInodes[inodeKey] = true
+			summary.FilesSizeMatched++
+
+			targetPath := abs
+			if rp, err := filepath.EvalSymlinks(abs); err == nil {
+				targetPath = rp
+			}
+
+			if m := ollamaBlobRe.FindStringSubmatch(ent.Name()); m != nil {
+				candidate := strings.ToLower(m[1])
+				if wantSet[candidate] {
+					if _, dup := byHash[candidate]; !dup {
+						byHash[candidate] = &localMatchedFile{AbsPath: targetPath, Size: st.Size(), SHA256: candidate, Source: kind, FastHash: true}
+						summary.OllamaFastMatches++
+					}
+				}
+				continue
+			}
+
+			allSatisfied := true
+			for h := range wantSet {
+				if _, dup := byHash[h]; !dup {
+					allSatisfied = false
+					break
+				}
+			}
+			if allSatisfied {
+				continue
+			}
+			digest, err := sha256File(targetPath)
+			if err != nil {
+				continue
+			}
+			summary.FilesHashed++
+			lower := strings.ToLower(digest)
+			if wantSet[lower] {
+				if _, dup := byHash[lower]; !dup {
+					byHash[lower] = &localMatchedFile{AbsPath: targetPath, Size: st.Size(), SHA256: lower, Source: kind}
+				}
+			}
+		}
+	}
+	for _, root := range roots {
+		walk(root.Dir, root.Kind)
+	}
+	summary.UniqueHashesFound = len(byHash)
+	return byHash, summary
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// matchCompleteSwarms mirrors matchCompleteSwarms (cross-seed.ts).
+type swarmMatch struct {
+	Event   *nostr.ParsedModelEvent
+	Sources []string
+}
+
+func matchCompleteSwarms(events []*nostr.ParsedModelEvent, byHash map[string]*localMatchedFile, limit int64) []swarmMatch {
+	matched := []swarmMatch{}
+	for _, ev := range events {
+		sourceSet := map[string]bool{}
+		complete := true
+		for _, f := range ev.Files {
+			m, ok := byHash[strings.ToLower(f.SHA256)]
+			if !ok || m.Size != f.Size {
+				complete = false
+				break
+			}
+			sourceSet[string(m.Source)] = true
+		}
+		if complete {
+			sources := make([]string, 0, len(sourceSet))
+			for s := range sourceSet {
+				sources = append(sources, s)
+			}
+			sort.Strings(sources)
+			matched = append(matched, swarmMatch{ev, sources})
+			if limit > 0 && int64(len(matched)) >= limit {
+				break
+			}
+		}
+	}
+	return matched
+}
+
+// stageCrossSeedSymlinks mirrors stageCrossSeedSymlinks (cross-seed.ts):
+// a 0-byte symlink tree under the staging root pointing at the original bytes.
+func stageCrossSeedSymlinks(stagingRoot string, ev *nostr.ParsedModelEvent, byHash map[string]*localMatchedFile) (string, error) {
+	swarmDir := filepath.Join(stagingRoot, strings.ToLower(ev.InfoHashHex))
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		return "", err
+	}
+	for _, f := range ev.Files {
+		local, ok := byHash[strings.ToLower(f.SHA256)]
+		if !ok {
+			return "", fmt.Errorf("cross-seed: missing matched file for %s", f.Name)
+		}
+		linkPath, ok := download.SafeJoin(swarmDir, f.Name)
+		if !ok {
+			return "", fmt.Errorf("cross-seed: unsafe file path in event: %s", f.Name)
+		}
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			return "", err
+		}
+		if lst, err := os.Lstat(linkPath); err == nil {
+			if lst.Mode()&os.ModeSymlink == 0 {
+				return "", fmt.Errorf("cross-seed: refusing to overwrite non-symlink at %s", linkPath)
+			}
+			_ = os.Remove(linkPath)
+		}
+		if err := os.Symlink(local.AbsPath, linkPath); err != nil {
+			return "", err
+		}
+	}
+	return swarmDir, nil
+}
+
+func runCrossSeed(a *cli.ParsedArgs) (int, error) {
+	auto := cli.HasFlag(a, "auto")
+	daemon := cli.HasFlag(a, "daemon")
+	dryRun := cli.HasFlag(a, "dry-run")
+
+	dirs := append([]string{}, a.Positional...)
+	dirs = append(dirs, cli.FlagAll(a, "dir")...)
+
+	stagingDir := cli.Flag(a, "staging-dir")
+	if stagingDir == "" {
+		stagingDir = crossSeedDefaultStagingRoot()
+	}
+	stagingRoot, err := filepath.Abs(stagingDir)
+	if err != nil {
+		return 0, err
+	}
+
+	watchMS := int64(0)
+	if v := cli.Flag(a, "watch"); v != "" && v != "true" {
+		ms, perr := cli.ParseDuration(v)
+		if perr != nil {
+			return 0, perr
+		}
+		watchMS = ms
+	}
+	if watchMS == 0 && daemon {
+		watchMS = 30 * 60 * 1000 // 30m default for --daemon (cross-seed.ts)
+	}
+
+	uploadLimit := int64(0)
+	if v := cli.Flag(a, "upload-limit"); v != "" {
+		n, perr := cli.ParseByteRate(v, "upload-limit")
+		if perr != nil {
+			return 0, perr
+		}
+		uploadLimit = n
+	}
+	downloadLimit := int64(0)
+	if v := cli.Flag(a, "download-limit"); v != "" {
+		n, perr := cli.ParseByteRate(v, "download-limit")
+		if perr != nil {
+			return 0, perr
+		}
+		downloadLimit = n
+	}
+
+	limit := int64(0)
+	if v := cli.Flag(a, "limit"); v != "" {
+		n, _ := cli.ValidLimitForCmd(v)
+		limit = n
+	}
+	typ := cli.ModelTypeForCmd(a)
+	relays := resolveRelays(a)
+
+	// Install the SIGINT/SIGTERM handler BEFORE the blocking initial relay
+	// fetch (finding #7916): with the handler registered only after the first
+	// scanOnce, signals that arrived during the ~10-19s fetch window were
+	// swallowed (a background shell's inherited SIG_IGN) and the daemon
+	// appeared hung.
+	sig := signalChan()
+
+	roots := discoverCrossSeedRoots(auto, dirs)
+	if len(roots) == 0 {
+		return emitJSON(map[string]any{
+			"ok":           true,
+			"rootsScanned": []scanRoot{},
+			"matchedCount": 0,
+			"seedingCount": 0,
+			"results":      []crossSeedResultOut{},
+			"message":      "no local model stores found; pass --dir <path> to scan custom folders",
+		}), nil
+	}
+
+	fmt.Fprintf(os.Stderr, "cross-seed: scanning %d store(s): %s\n", len(roots), rootsString(roots))
+
+	scanOnce := func(alreadyActive map[string]bool) (scanSummaryOut, []crossSeedResultOut, int) {
+		events := fetchCrossSeedEvents(relays)
+		eligible := filterEligibleEvents(events, typ, cli.Flag(a, "filter"), trustedAuthors(a))
+		if len(alreadyActive) > 0 {
+			kept := eligible[:0]
+			for _, ev := range eligible {
+				if !alreadyActive[strings.ToLower(ev.InfoHashHex)] {
+					kept = append(kept, ev)
+				}
+			}
+			eligible = kept
+		}
+		byHash, summary := scanLocalStoresForHashes(roots, eligible)
+		matched := matchCompleteSwarms(eligible, byHash, limit)
+
+		results := []crossSeedResultOut{}
+		ready := 0
+		for _, m := range matched {
+			if dryRun {
+				results = append(results, crossSeedResultOut{
+					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+					Sources: m.Sources, Status: "would-seed",
+				})
+				continue
+			}
+			swarmDir, serr := stageCrossSeedSymlinks(stagingRoot, m.Event, byHash)
+			if serr != nil {
+				results = append(results, crossSeedResultOut{
+					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+					Sources: m.Sources, Status: "error", Reason: serr.Error(),
+				})
+				continue
+			}
+			// No Go BitTorrent engine exists, so the swarm cannot actually be
+			// announced/seeded; TS still reports status "seeding" here and the
+			// engine load fails afterwards (see runCrossSeed below).
+			ready++
+			results = append(results, crossSeedResultOut{
+				ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+				InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+				TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+				Sources: m.Sources, StagingDir: swarmDir, Status: "seeding",
+			})
+		}
+		return summary, results, ready
+	}
+
+	// Run the initial blocking scan (relay fetch + local hashing) in a
+	// goroutine so a SIGINT/SIGTERM during the fetch interrupts it
+	// immediately instead of waiting out the relay query timeout.
+	type scanOutcome struct {
+		summary scanSummaryOut
+		results []crossSeedResultOut
+		ready   int
+	}
+	scanStart := time.Now()
+	scanDone := make(chan scanOutcome, 1)
+	go func() {
+		s, r, n := scanOnce(map[string]bool{})
+		scanDone <- scanOutcome{s, r, n}
+	}()
+	var summary scanSummaryOut
+	var results []crossSeedResultOut
+	var ready int
+	select {
+	case outcome := <-scanDone:
+		summary, results, ready = outcome.summary, outcome.results, outcome.ready
+	case <-sig:
+		// Signal during the initial fetch: TS-style clean stop, exit 0.
+		return emitJSON(map[string]any{
+			"ok":      true,
+			"daemon":  daemon,
+			"stopped": true,
+			"cycles":  0,
+			"ms":      time.Since(scanStart).Milliseconds(),
+		}), nil
+	}
+
+	if dryRun || (ready == 0 && watchMS == 0) {
+		return emitJSON(map[string]any{
+			"ok":           true,
+			"dryRun":       dryRun,
+			"stagingRoot":  stagingRoot,
+			"scan":         summary,
+			"matchedCount": len(results),
+			"seedingCount": 0,
+			"results":      results,
+		}), nil
+	}
+
+	if daemon || watchMS > 0 {
+		// Watch/daemon mode: serve the scan/match loop until SIGINT/SIGTERM
+		// (TS runCrossSeed serves the loop whenever watchIntervalMs is set).
+		// With no Go engine there is nothing to seed, so cycles only rescan
+		// for newly downloaded weights and log engine-unavailable status.
+		fmt.Fprintf(os.Stderr, "cross-seed: daemon starting (watch %dms, upload-limit %d, download-limit %d)\n", watchMS, uploadLimit, downloadLimit)
+		_ = writeJSONErr(os.Stdout, map[string]any{
+			"ok":              true,
+			"daemon":          daemon,
+			"stagingRoot":     stagingRoot,
+			"watchIntervalMs": watchMS,
+			"uploadLimit":     uploadLimit,
+			"downloadLimit":   downloadLimit,
+			"scan":            summary,
+			"matchedCount":    len(results),
+			"seedingCount":    0,
+			"engine":          "unavailable",
+			"results":         results,
+		})
+		active := map[string]bool{}
+		cycles := 0
+		started := time.Now()
+		ticker := time.NewTicker(time.Duration(watchMS) * time.Millisecond)
+		defer ticker.Stop()
+		stopped := func(doneCycles int) int {
+			return emitJSON(map[string]any{
+				"ok":      true,
+				"daemon":  daemon,
+				"stopped": true,
+				"cycles":  doneCycles,
+				"ms":      time.Since(started).Milliseconds(),
+			})
+		}
+		for {
+			select {
+			case <-sig:
+				return stopped(cycles), nil
+			case <-ticker.C:
+				cycles++
+				// Rescan in a goroutine so a signal during a blocking
+				// fetch stops the daemon immediately instead of waiting
+				// for the relay query timeout.
+				cycleDone := make(chan scanOutcome, 1)
+				go func() {
+					s, r, n := scanOnce(active)
+					cycleDone <- scanOutcome{s, r, n}
+				}()
+				select {
+				case outcome := <-cycleDone:
+					fmt.Fprintf(os.Stderr, "cross-seed: watch rescan cycle %d: visited=%d matched=%d ready=%d (engine unavailable, not seeding)\n",
+						cycles, outcome.summary.FilesVisited, len(outcome.results), outcome.ready)
+					_ = outcome.summary
+					_ = outcome.results
+				case <-sig:
+					return stopped(cycles), nil
+				}
+			}
+		}
+	}
+
+	// Non-daemon with ready swarms: the Go BitTorrent engine is unavailable,
+	// mirroring the TS engine-unavailable error shape (cross-seed.ts:635).
+	_ = writeJSON(os.Stdout, map[string]any{
+		"ok":            false,
+		"error":         "torrent engine unavailable: no Go BitTorrent engine (internal/bt has no seeder)",
+		"stagingRoot":   stagingRoot,
+		"uploadLimit":   uploadLimit,
+		"downloadLimit": downloadLimit,
+		"scan":          summary,
+		"results":       results,
+	})
+	return 1, nil
+}
+
+func rootsString(roots []scanRoot) string {
+	parts := make([]string, 0, len(roots))
+	for _, r := range roots {
+		parts = append(parts, string(r.Kind)+":"+r.Dir)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// fetchCrossSeedEvents mirrors fetchRelayEvents: partial relay failures are
+// tolerated; a pool with no connected relays yields zero events.
+func fetchCrossSeedEvents(relays []string) []*nostr.ParsedModelEvent {
+	if len(relays) == 0 {
+		return nil
+	}
+	pool := nostr.NewRelayPool(relays, 10000)
+	if err := pool.Connect(); err != nil {
+		return nil
+	}
+	defer pool.Close()
+	events, err := pool.Query(map[string]any{"kinds": []int{nostr.ModelEventKind}, "limit": 2000})
+	if err != nil {
+		return nil
+	}
+	out := make([]*nostr.ParsedModelEvent, 0, len(events))
+	for _, ev := range events {
+		parsed, perr := nostr.ParseModelEvent(ev)
+		if perr != nil {
+			continue
+		}
+		out = append(out, parsed)
+	}
+	return out
+}
+
+// writeJSONErr prints one pretty JSON object and returns nil.
+func writeJSONErr(w io.Writer, v any) error { return writeJSON(w, v) }
+
+func fileDevInoKey(st os.FileInfo) string {
+	if si, ok := st.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d:%d", uint64(si.Dev), uint64(si.Ino))
+	}
+	return "0:0"
+}
+
+// emitJSON prints one pretty JSON object to stdout and returns exit code 0.
+func emitJSON(v any) int {
+	_ = writeJSON(os.Stdout, v)
+	return 0
+}

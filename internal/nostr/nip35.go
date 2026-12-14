@@ -1,0 +1,424 @@
+package nostr
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// NIP-35 (kind 2003) model/dataset publish events, mirroring
+// packages/core/src/nip35.ts.
+//
+// Tag layout (PRD §5.1 + P2P slice extensions; all additive):
+//
+//	["title", title]                 human title (NIP-35)
+//	["t", title]                     legacy title, emitted alongside `title`
+//	["d", modelId]                   org/name identifier (HuggingFace-style)
+//	["x", infoHashHex]               BitTorrent v1 infohash
+//	["i", "btmh:1220<v2hex>"]         BitTorrent v2 infohash (multihash)
+//	["tracker", url]                  repeatable, NIP-35 trackers
+//	["type", "model" | "dataset"]    missing ⇒ model
+//	["revision", commitSha]          upstream pin (e.g. HF commit)
+//	["upstream", url]                 e.g. https://huggingface.co/<id>
+//	["format", fmt]                  repeatable: gguf, safetensors, parquet…
+//	["size", totalBytes]             total payload size
+//	["license", license]             e.g. apache-2.0, mit
+//	["architecture", arch]           e.g. llama
+//	["quantization", quant]          e.g. Q4_K_M, fp16
+//	["params", paramCount]           e.g. 70B
+//	["file", name, size, piecesRoot?] repeatable; 4th = v2 pieces root hex
+//	["sha256", name, hex]            repeatable, official SHA-256 per file
+//	["webseed", url, "flat"?]        repeatable web seeds; "flat" ⇒ file URL
+//	                                   is base + path (HF resolve layout)
+//	["category", cat]                repeatable
+//	["seeders", n] ["leechers", n]   optional self-reported swarm stats
+
+// ModelEventKind is the NIP-35 model/dataset event kind.
+const ModelEventKind = 2003
+
+// ModelType distinguishes models from datasets.
+type ModelType string
+
+// Model types accepted by NIP-35.
+const (
+	ModelTypeModel   ModelType = "model"
+	ModelTypeDataset ModelType = "dataset"
+)
+
+var modelTypes = map[ModelType]bool{ModelTypeModel: true, ModelTypeDataset: true}
+
+// ModelFile describes one file in the published payload.
+type ModelFile struct {
+	Name string
+	Size int64
+	// SHA256 is the official SHA-256 (hex), when published.
+	SHA256 string
+	// PiecesRoot is the BEP-52 v2 pieces root (hex), when the torrent is v2/hybrid.
+	PiecesRoot string
+}
+
+// ModelPublishInput is the input to CreateModelEvent; mirrors the TS
+// ModelPublishInput interface.
+type ModelPublishInput struct {
+	Title       string
+	ModelID     string // org/model, e.g. "meta-llama/Llama-3-70B"
+	InfoHashHex string
+	// InfoHashV2Hex is the v2 infohash (64 hex) for hybrid/v2 torrents.
+	InfoHashV2Hex string
+	// Type defaults to "model"; always emitted explicitly.
+	Type ModelType
+	// Revision is the upstream commit (e.g. HF `sha`) the bytes are pinned to.
+	Revision string
+	// Upstream is the upstream page, e.g. https://huggingface.co/<id>
+	Upstream string
+	// Formats are file formats (see detectFormats in the TS source).
+	Formats []string
+	// TotalSize is the total payload bytes (nil ⇒ omitted).
+	TotalSize *int64
+	Trackers  []string
+	License  string
+	Architecture string
+	Quantization      string
+	Params            string
+	Files             []ModelFile
+	WebSeeds          []string // BEP-19 web seeds (`["webseed", url]`)
+	FlatWebSeeds      []string // flat web seeds (`["webseed", url, "flat"]`)
+	Categories        []string
+	Description       string
+	Seeders           *int64 // reported swarm stats, optional
+	Leechers          *int64
+	CreatedAt         *int64 // override created_at (seconds) for deterministic tests
+}
+
+var (
+	infoHashRe = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+	hex64Re2   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// BuildModelTags constructs the NIP-35 tag array in the exact order used by
+// the TypeScript client (buildModelTags).
+func BuildModelTags(input ModelPublishInput) ([][]string, error) {
+	infoHashHex := strings.ToLower(input.InfoHashHex)
+	if !infoHashRe.MatchString(infoHashHex) {
+		return nil, fmt.Errorf("buildModelTags: invalid infohash %q", input.InfoHashHex)
+	}
+	if input.Type != "" && !modelTypes[input.Type] {
+		return nil, fmt.Errorf("buildModelTags: invalid type %q (model|dataset)", input.Type)
+	}
+	tags := [][]string{
+		{"title", input.Title},
+		{"t", input.Title}, // legacy title (one release), see header
+		{"d", input.ModelID},
+		{"x", infoHashHex},
+	}
+	if input.InfoHashV2Hex != "" {
+		v2 := strings.ToLower(input.InfoHashV2Hex)
+		if !hex64Re2.MatchString(v2) {
+			return nil, fmt.Errorf("buildModelTags: invalid v2 infohash %q", input.InfoHashV2Hex)
+		}
+		tags = append(tags, []string{"i", "btmh:1220" + v2})
+	}
+	if input.Type != "" {
+		tags = append(tags, []string{"type", string(input.Type)})
+	} else {
+		tags = append(tags, []string{"type", "model"})
+	}
+	if input.Revision != "" {
+		tags = append(tags, []string{"revision", input.Revision})
+	}
+	if input.Upstream != "" {
+		tags = append(tags, []string{"upstream", input.Upstream})
+	}
+	for _, f := range input.Formats {
+		tags = append(tags, []string{"format", f})
+	}
+	if input.TotalSize != nil {
+		if *input.TotalSize < 0 {
+			return nil, errors.New("buildModelTags: totalSize must be a non-negative integer")
+		}
+		tags = append(tags, []string{"size", strconv.FormatInt(*input.TotalSize, 10)})
+	}
+	for _, tr := range input.Trackers {
+		tags = append(tags, []string{"tracker", tr})
+	}
+	if input.License != "" {
+		tags = append(tags, []string{"license", input.License})
+	}
+	if input.Architecture != "" {
+		tags = append(tags, []string{"architecture", input.Architecture})
+	}
+	if input.Quantization != "" {
+		tags = append(tags, []string{"quantization", input.Quantization})
+	}
+	if input.Params != "" {
+		tags = append(tags, []string{"params", input.Params})
+	}
+	for _, f := range input.Files {
+		ft := []string{"file", f.Name, strconv.FormatInt(f.Size, 10)}
+		if f.PiecesRoot != "" {
+			pr := strings.ToLower(f.PiecesRoot)
+			if !hex64Re2.MatchString(pr) {
+				return nil, fmt.Errorf("buildModelTags: invalid pieces root for %q", f.Name)
+			}
+			ft = append(ft, pr)
+		}
+		tags = append(tags, ft)
+		if f.SHA256 != "" {
+			tags = append(tags, []string{"sha256", f.Name, strings.ToLower(f.SHA256)})
+		}
+	}
+	for _, ws := range input.WebSeeds {
+		tags = append(tags, []string{"webseed", ws})
+	}
+	for _, ws := range input.FlatWebSeeds {
+		tags = append(tags, []string{"webseed", ws, "flat"})
+	}
+	for _, c := range input.Categories {
+		tags = append(tags, []string{"category", c})
+	}
+	if input.Seeders != nil {
+		tags = append(tags, []string{"seeders", strconv.FormatInt(*input.Seeders, 10)})
+	}
+	if input.Leechers != nil {
+		tags = append(tags, []string{"leechers", strconv.FormatInt(*input.Leechers, 10)})
+	}
+	return tags, nil
+}
+
+// CreateModelEvent builds and signs a kind-2003 NIP-35 model event.
+func CreateModelEvent(input ModelPublishInput, secretKey []byte) (*Event, error) {
+	pubkey, err := PublicKey(secretKey)
+	if err != nil {
+		return nil, err
+	}
+	pubkeyHex := strings.ToLower(hex.EncodeToString(pubkey))
+	tags, err := BuildModelTags(input)
+	if err != nil {
+		return nil, err
+	}
+	createdAt := time.Now().Unix()
+	if input.CreatedAt != nil {
+		createdAt = *input.CreatedAt
+	}
+	return SignEvent(EventTemplate{
+		Kind:      ModelEventKind,
+		CreatedAt: createdAt,
+		Tags:      tags,
+		Content:   input.Description,
+	}, pubkeyHex, secretKey)
+}
+
+// ParsedModelFile is a file entry extracted from a parsed event.
+type ParsedModelFile struct {
+	Name       string
+	Size       int64
+	SHA256     string
+	PiecesRoot string
+}
+
+// WebSeed is a web seed with its URL semantics.
+type WebSeed struct {
+	URL  string
+	Flat bool
+}
+
+// ParsedModelEvent is the structured view of a verified kind-2003 event.
+type ParsedModelEvent struct {
+	Event      *Event
+	Title      string
+	ModelID    string
+	InfoHashHex string
+	InfoHashV2 string // v2 infohash (64 hex) from `["i", "btmh:1220…"]`
+	Type       ModelType
+	Revision   string
+	Upstream   string
+	Formats    []string // de-duplicated, lowercase
+	TotalSize  int64    // `size` tag when valid, else the sum of file sizes
+	Trackers   []string
+	License    string
+	Architecture string
+	Quantization  string
+	Params        string
+	Files         []ParsedModelFile
+	WebSeeds      []string // every web seed URL (flat and BEP-19), in tag order
+	WebSeedEntries []WebSeed
+	Categories    []string
+	Description   string
+}
+
+// ErrInvalidModelEvent is returned by ParseModelEvent for wrong kind, bad
+// signature, or missing required tags (the TS parser returns null there).
+var ErrInvalidModelEvent = errors.New("invalid model event")
+
+// ParseModelEvent verifies the signature (strict, PRD §6) and extracts
+// structured fields. It returns ErrInvalidModelEvent for wrong kind, bad
+// signature, or missing title/d/x tags.
+func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
+	if ev == nil || ev.Kind != ModelEventKind {
+		return nil, ErrInvalidModelEvent
+	}
+	if !VerifyEvent(ev) {
+		return nil, ErrInvalidModelEvent
+	}
+	byTag := func(name string) [][]string {
+		var out [][]string
+		for _, t := range ev.Tags {
+			if len(t) > 0 && t[0] == name {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	first := func(name string) string {
+		tags := byTag(name)
+		if len(tags) == 0 || len(tags[0]) < 2 || tags[0][1] == "" {
+			return ""
+		}
+		return tags[0][1]
+	}
+	// NIP-35 `title` wins; legacy events carry the title in `t`
+	title := first("title")
+	if title == "" {
+		title = first("t")
+	}
+	modelID := first("d")
+	infoHashHex := first("x")
+	if title == "" || modelID == "" || infoHashHex == "" {
+		return nil, ErrInvalidModelEvent
+	}
+
+	sha256ByName := map[string]string{}
+	for _, t := range byTag("sha256") {
+		if len(t) >= 3 && t[1] != "" && t[2] != "" {
+			sha256ByName[t[1]] = strings.ToLower(t[2])
+		}
+	}
+	var files []ParsedModelFile
+	for _, t := range byTag("file") {
+		name := ""
+		if len(t) >= 2 {
+			name = t[1]
+		}
+		size, _ := strconv.ParseInt(tagAt(t, 2), 10, 64)
+		f := ParsedModelFile{Name: name, Size: size}
+		if sha, ok := sha256ByName[name]; ok {
+			f.SHA256 = sha
+		}
+		pr := strings.ToLower(tagAt(t, 3))
+		if pr != "" && hex64Re2.MatchString(pr) {
+			f.PiecesRoot = pr
+		}
+		files = append(files, f)
+	}
+
+	var infoHashV2 string
+	for _, t := range byTag("i") {
+		v := strings.ToLower(tagAt(t, 1))
+		if strings.HasPrefix(v, "btmh:1220") && hex64Re2.MatchString(v[9:]) {
+			infoHashV2 = v[9:]
+			break
+		}
+	}
+
+	modelType := ModelTypeModel
+	if first("type") == "dataset" {
+		modelType = ModelTypeDataset
+	}
+
+	sizeTag := first("size")
+	var totalSize int64
+	if sizeTag != "" && isDigits(sizeTag) {
+		totalSize, _ = strconv.ParseInt(sizeTag, 10, 64)
+	} else {
+		for _, f := range files {
+			totalSize += f.Size
+		}
+	}
+
+	var webSeedEntries []WebSeed
+	for _, t := range byTag("webseed") {
+		url := tagAt(t, 1)
+		if url == "" {
+			continue
+		}
+		webSeedEntries = append(webSeedEntries, WebSeed{URL: url, Flat: tagAt(t, 2) == "flat"})
+	}
+	var webSeeds []string
+	for _, w := range webSeedEntries {
+		webSeeds = append(webSeeds, w.URL)
+	}
+
+	// de-duplicated lowercase formats
+	seenFormat := map[string]bool{}
+	var formats []string
+	for _, t := range byTag("format") {
+		f := strings.ToLower(tagAt(t, 1))
+		if f != "" && !seenFormat[f] {
+			seenFormat[f] = true
+			formats = append(formats, f)
+		}
+	}
+	// de-duplicated trackers
+	seenTracker := map[string]bool{}
+	var trackers []string
+	for _, t := range byTag("tracker") {
+		tr := tagAt(t, 1)
+		if tr != "" && !seenTracker[tr] {
+			seenTracker[tr] = true
+			trackers = append(trackers, tr)
+		}
+	}
+	var categories []string
+	for _, t := range byTag("category") {
+		if c := tagAt(t, 1); c != "" {
+			categories = append(categories, c)
+		}
+	}
+
+	out := &ParsedModelEvent{
+		Event:         ev,
+		Title:         title,
+		ModelID:       modelID,
+		InfoHashHex:   strings.ToLower(infoHashHex),
+		InfoHashV2:    infoHashV2,
+		Type:          modelType,
+		Revision:      first("revision"),
+		Upstream:      first("upstream"),
+		Formats:       formats,
+		TotalSize:     totalSize,
+		Trackers:      trackers,
+		License:       first("license"),
+		Architecture:  first("architecture"),
+		Quantization:  first("quantization"),
+		Params:        first("params"),
+		Files:         files,
+		WebSeeds:      webSeeds,
+		WebSeedEntries: webSeedEntries,
+		Categories:    categories,
+		Description:   ev.Content,
+	}
+	return out, nil
+}
+
+func tagAt(t []string, i int) string {
+	if i < len(t) {
+		return t[i]
+	}
+	return ""
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}

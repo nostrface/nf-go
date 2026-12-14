@@ -1,0 +1,327 @@
+package download
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// ---- WebSeedFileUrls ----
+
+func TestWebSeedFileUrls(t *testing.T) {
+	flat := WebSeed{URL: "https://huggingface.co/org/model/resolve/sha123/", Flat: true}
+	got := WebSeedFileUrls(flat, "sub/weights.bin", "model")
+	if len(got) != 1 || got[0] != "https://huggingface.co/org/model/resolve/sha123/sub/weights.bin" {
+		t.Fatalf("flat seeds must only yield base+path, got %v", got)
+	}
+
+	legacy := WebSeed{URL: "https://seed.example.com/base/", Flat: false}
+	got = WebSeedFileUrls(legacy, "model.gguf", "my model")
+	want := []string{
+		"https://seed.example.com/base/model.gguf",
+		"https://seed.example.com/base/my%20model/model.gguf",
+	}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("legacy seeds must yield base+path then BEP-19 base+<torrentName>/path, got %v", got)
+	}
+
+	// Legacy seed without trailing slash: no BEP-19 fallback (matches TS: url.endsWith("/")).
+	noSlash := WebSeed{URL: "https://seed.example.com", Flat: false}
+	got = WebSeedFileUrls(noSlash, "a.bin", "t")
+	if len(got) != 1 || got[0] != "https://seed.example.com/a.bin" {
+		t.Fatalf("unexpected candidates for seed without trailing slash: %v", got)
+	}
+}
+
+// ---- token host scoping ----
+
+func TestAuthHeadersForHostScoping(t *testing.T) {
+	const tok = "hf_secret"
+	for _, host := range []string{"https://huggingface.co/org/m/resolve/x/file.bin", "https://hf.co/short/file.bin"} {
+		h := authHeadersFor(host, tok)
+		if h.Get("Authorization") != "Bearer "+tok {
+			t.Fatalf("host %s must receive the HF token, header=%q", host, h.Get("Authorization"))
+		}
+	}
+	for _, u := range []string{
+		"https://seed.example.com/base/file.bin",
+		"http://127.0.0.1:9999/file.bin",
+		"https://HF.CO.evil.example/file.bin",
+	} {
+		if h := authHeadersFor(u, tok); h.Get("Authorization") != "" {
+			t.Fatalf("host of %s must NOT receive the HF token, got %q", u, h.Get("Authorization"))
+		}
+	}
+	if h := authHeadersFor("https://huggingface.co/x", ""); h.Get("Authorization") != "" {
+		t.Fatal("empty token must never produce an Authorization header")
+	}
+}
+
+// ---- download via httptest ----
+
+func TestDownloadFileVerified(t *testing.T) {
+	body := []byte("nostrface web seed payload 0123456789")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, string(body))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "model.gguf")
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", dest, sha256Hex(body), Options{})
+	if err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if st != StatusVerified {
+		t.Fatalf("status = %s, want verified", st)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("dest content mismatch: %q %v", got, err)
+	}
+	if size != int64(len(body)) {
+		t.Fatalf("size = %d, want %d", size, len(body))
+	}
+	if _, err := os.Stat(dest + ".part"); !os.IsNotExist(err) {
+		t.Fatal(".part file must be renamed away after success")
+	}
+}
+
+func TestDownloadFileTampered(t *testing.T) {
+	body := []byte("tampered-by-mitm payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, string(body))
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "model.gguf")
+	st, _, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", dest, sha256Hex([]byte("expected-bytes")), Options{})
+	if err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if st != StatusTampered {
+		t.Fatalf("status = %s, want tampered", st)
+	}
+}
+
+func TestDownloadFileRangeResume(t *testing.T) {
+	full := []byte("AAAAAAAAAA" + "BBBBBBBBBB" + "CCCCCCCCCC") // 30 bytes
+	part1 := full[:10]
+	var seenRange string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRange = r.Header.Get("Range")
+		if seenRange == "" {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, string(full))
+			return
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		fmt.Fprint(w, string(full[10:]))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "nested", "model.bin")
+	// Pre-existing partial download: resume must send Range: bytes=10-
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest+".part", part1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/model.bin", dest, sha256Hex(full), Options{})
+	if err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if seenRange != "bytes=10-" {
+		t.Fatalf("Range header = %q, want bytes=10-", seenRange)
+	}
+	if st != StatusVerified {
+		t.Fatalf("status = %s, want verified (resumed hash must include the existing part)", st)
+	}
+	if size != int64(len(full)) {
+		t.Fatalf("size = %d, want %d", size, len(full))
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || string(got) != string(full) {
+		t.Fatalf("resumed content mismatch: %q %v", got, err)
+	}
+}
+
+func TestDownloadFileMissing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	results := DownloadModelFiles(context.Background(),
+		[]File{{Name: "model.gguf", Size: 10, Sha256: sha256Hex([]byte("x"))}},
+		[]WebSeed{{URL: srv.URL + "/", Flat: true}},
+		t.TempDir(), Options{})
+	if len(results) != 1 {
+		t.Fatalf("want 1 result, got %d", len(results))
+	}
+	r := results[0]
+	if r.Status != StatusMissing || r.Error == "" {
+		t.Fatalf("want missing with error, got %+v", r)
+	}
+	if r.Expected != sha256Hex([]byte("x")) {
+		t.Fatalf("expected hash missing from result: %+v", r)
+	}
+}
+
+func TestDownloadModelFilesNoHashAndUnsafePath(t *testing.T) {
+	results := DownloadModelFiles(context.Background(),
+		[]File{
+			{Name: "README.md", Size: 5, Sha256: ""},
+			{Name: "../escape.gguf", Size: 5, Sha256: "abc"},
+		},
+		nil, t.TempDir(), Options{})
+	if results[0].Status != StatusNoHashPublished {
+		t.Fatalf("file without sha256 tag must be no-hash-published, got %+v", results[0])
+	}
+	if results[1].Status != StatusMissing || results[1].Error != "unsafe path in event" {
+		t.Fatalf("escaping path must be missing with 'unsafe path in event', got %+v", results[1])
+	}
+}
+
+// ---- verify aggregator ----
+
+func TestVerifyAgainstEventAndSummarize(t *testing.T) {
+	dir := t.TempDir()
+	good := []byte("good bytes")
+	bad := []byte("bad bytes")
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "good.bin"), good, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "bad.bin"), bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	results := VerifyAgainstEvent([]File{
+		{Name: "good.bin", Size: int64(len(good)), Sha256: sha256Hex(good)},
+		{Name: "sub/bad.bin", Size: int64(len(bad)), Sha256: sha256Hex([]byte("something else"))},
+		{Name: "absent.bin", Size: 1, Sha256: "aaaa"},
+		{Name: "nohash.bin", Size: 1, Sha256: ""},
+	}, dir)
+
+	sum := Summarize(results)
+	if sum.Verified != 1 || sum.Tampered != 1 || sum.Missing != 1 || sum.NoHashPublished != 1 {
+		t.Fatalf("summary = %+v, want {1,1,1,1}", sum)
+	}
+	if AllVerified(results) {
+		t.Fatal("AllVerified must be false when anything is tampered/missing")
+	}
+	for _, r := range results {
+		if r.Status == StatusVerified && r.Actual != sha256Hex(good) {
+			t.Fatalf("verified result must carry the computed actual hash: %+v", r)
+		}
+	}
+}
+
+func TestSafeJoin(t *testing.T) {
+	dir := t.TempDir()
+	if p, ok := SafeJoin(dir, "sub/a.bin"); !ok || p != filepath.Join(dir, "sub/a.bin") {
+		t.Fatalf("safe path rejected: %q %v", p, ok)
+	}
+	for _, bad := range []string{"../evil", "a/../../evil", "/abs/path"} {
+		if _, ok := SafeJoin(dir, bad); ok {
+			t.Fatalf("unsafe path %q accepted", bad)
+		}
+	}
+	// download.ts:192 — safeJoin rejects any rel starting with "..", so a
+	// file literally named "..config" is unsafe (parity with TS startsWith).
+	for _, bad := range []string{"..config", "..", "...weird"} {
+		if _, ok := SafeJoin(dir, bad); ok {
+			t.Fatalf("dot-prefix path %q must be rejected like TS rel.startsWith(\"..\")", bad)
+		}
+	}
+	if _, ok := SafeJoin(dir, "models/..config"); !ok {
+		t.Fatal("a..b-style interior dots are fine; models/..config should be accepted")
+	}
+}
+
+// TestDownloadModelFilesNoSourceField pins the TS output shape:
+// downloadModelFiles itself sets no `source` on per-file results
+// (download.ts:197-217); the caller adds source:"http" only to verified
+// results (download.ts:544).
+func TestDownloadModelFilesNoSourceField(t *testing.T) {
+	body := []byte("webseed parity payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "gone") {
+			http.Error(w, "nope", http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, string(body))
+	}))
+	defer srv.Close()
+
+	results := DownloadModelFiles(context.Background(),
+		[]File{
+			{Name: "model.gguf", Size: int64(len(body)), Sha256: sha256Hex(body)},
+			{Name: "gone.bin", Size: 3, Sha256: sha256Hex([]byte("other"))},
+		},
+		[]WebSeed{{URL: srv.URL, Flat: true}}, t.TempDir(), Options{})
+	if results[0].Status != StatusVerified {
+		t.Fatalf("status = %s, want verified (%+v)", results[0].Status, results[0])
+	}
+	if results[0].Source != "" {
+		t.Fatalf("verified result must carry no source field from downloadModelFiles, got %q", results[0].Source)
+	}
+	if results[1].Status != StatusMissing || results[1].Source != "" {
+		t.Fatalf("missing result must be source-less, got %+v", results[1])
+	}
+}
+
+func TestHFTokenFromEnv(t *testing.T) {
+	os.Setenv("HF_TOKEN", "tok-a")
+	defer os.Unsetenv("HF_TOKEN")
+	os.Setenv("HUGGING_FACE_HUB_TOKEN", "tok-b")
+	defer os.Unsetenv("HUGGING_FACE_HUB_TOKEN")
+	if got := HFTokenFromEnv(); got != "tok-a" {
+		t.Fatalf("HF_TOKEN must win, got %q", got)
+	}
+	os.Unsetenv("HF_TOKEN")
+	if got := HFTokenFromEnv(); got != "tok-b" {
+		t.Fatalf("fallback to HUGGING_FACE_HUB_TOKEN, got %q", got)
+	}
+	os.Unsetenv("HUGGING_FACE_HUB_TOKEN")
+	if got := HFTokenFromEnv(); got != "" {
+		t.Fatalf("empty expected, got %q", got)
+	}
+}
+
+// Token flows end-to-end through DownloadFile against an httptest server
+// whose URL is NOT an HF host, so no Authorization header must be sent.
+func TestDownloadFileTokenNotSentToForeignHost(t *testing.T) {
+	var sawAuth bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization") != ""
+		fmt.Fprint(w, "payload")
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "f.bin")
+	if _, _, err := DownloadFile(context.Background(), srv.URL+"/f.bin", dest, sha256Hex([]byte("payload")), Options{HFToken: "secret"}); err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if sawAuth {
+		t.Fatal("Authorization header leaked to a non-HF host")
+	}
+}
