@@ -2,6 +2,7 @@ package nostr
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/nostrface/nf-go/internal/netutil"
 )
 
 // RelayPool is a minimal NIP-01 relay-pool client (PRD §4/§5.2), mirroring
@@ -31,13 +33,42 @@ type PublishResult struct {
 	RejectedBy  []string `json:"rejectedBy"`
 }
 
+const (
+	// connectGraceAfterFirst is how long Connect waits for slower secondary
+	// relays after at least one relay has already connected.
+	connectGraceAfterFirst = 1500 * time.Millisecond
+	// maxSingleConnectTimeout caps each individual relay handshake so a dead
+	// secondary relay never stalls startup for 30s+.
+	maxSingleConnectTimeout = 5000 * time.Millisecond
+	// queryGraceAfterFirstEOSE is how long Query waits for slower secondary
+	// relays after the first relay responds with EOSE.
+	queryGraceAfterFirstEOSE = 1500 * time.Millisecond
+)
+
 type pendingQuery struct {
-	mu         sync.Mutex
-	subID      string
-	events     []*Event
-	eoseCount  int
-	relayCount int
-	done       chan struct{}
+	mu          sync.Mutex
+	subID       string
+	events      []*Event
+	eoseCount   int
+	relayCount  int
+	firstEOSE   chan struct{}
+	firstClosed bool
+	done        chan struct{}
+	doneClosed  bool
+}
+
+func (q *pendingQuery) markFirstEOSE() {
+	if !q.firstClosed {
+		q.firstClosed = true
+		close(q.firstEOSE)
+	}
+}
+
+func (q *pendingQuery) markDone() {
+	if !q.doneClosed {
+		q.doneClosed = true
+		close(q.done)
+	}
 }
 
 type publishWaiter struct {
@@ -89,27 +120,107 @@ func (p *RelayPool) ConnectedRelays() []string {
 	return out
 }
 
-// Connect connects to every configured relay. It returns an error (after
-// closing whatever connected) if any relay fails, mirroring the TS
-// Promise.all semantics.
+// Connect connects to configured relays in parallel. Once at least one relay
+// connects, it waits at most connectGraceAfterFirst for slower secondary relays
+// before returning nil so a stalled secondary relay never delays CLI queries.
+// It returns an error only if zero relays connect.
 func (p *RelayPool) Connect() error {
+	if len(p.relayUrls) == 0 {
+		return nil
+	}
 	timeout := time.Duration(p.timeoutMs) * time.Millisecond
-	for _, url := range p.relayUrls {
-		dialer := websocket.Dialer{HandshakeTimeout: timeout}
-		conn, resp, err := dialer.Dial(url, nil)
-		if err != nil {
-			if resp != nil {
-				err = fmt.Errorf("relay connect failed (%s): %w", resp.Status, err)
-			} else {
-				err = fmt.Errorf("relay connect timeout: %s", url)
+	dialTimeout := timeout
+	if dialTimeout > maxSingleConnectTimeout {
+		dialTimeout = maxSingleConnectTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+
+	type dialResult struct {
+		url  string
+		conn *websocket.Conn
+		err  error
+	}
+	results := make(chan dialResult, len(p.relayUrls))
+
+	for _, u := range p.relayUrls {
+		relayURL := u
+		go func() {
+			dialer := netutil.NewWebSocketDialer(relayURL, dialTimeout)
+			conn, resp, err := dialer.DialContext(ctx, relayURL, nil)
+			if err != nil {
+				if resp != nil {
+					err = fmt.Errorf("relay connect failed (%s): %w", resp.Status, err)
+				} else {
+					err = fmt.Errorf("relay connect timeout: %s (%w)", relayURL, err)
+				}
+				results <- dialResult{url: relayURL, err: err}
+				return
 			}
-			p.Close()
-			return err
+			results <- dialResult{url: relayURL, conn: conn}
+		}()
+	}
+
+	var firstErr error
+	connected := 0
+	pending := len(p.relayUrls)
+	var graceTimer *time.Timer
+	var graceCh <-chan time.Time
+
+	for pending > 0 {
+		select {
+		case res := <-results:
+			pending--
+			if res.err != nil {
+				if firstErr == nil {
+					firstErr = res.err
+				}
+				continue
+			}
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				_ = res.conn.Close()
+				continue
+			}
+			p.sockets[res.url] = res.conn
+			p.mu.Unlock()
+			go p.readLoop(res.url, res.conn)
+			connected++
+			if connected == 1 && pending > 0 {
+				grace := connectGraceAfterFirst
+				if grace > dialTimeout {
+					grace = dialTimeout
+				}
+				graceTimer = time.NewTimer(grace)
+				graceCh = graceTimer.C
+			}
+		case <-graceCh:
+			// At least one relay is already up; cancel straggler dials and clean
+			// up any late connection that raced with cancel().
+			cancel()
+			go func(rem int) {
+				for i := 0; i < rem; i++ {
+					r := <-results
+					if r.conn != nil {
+						_ = r.conn.Close()
+					}
+				}
+			}(pending)
+			pending = 0
 		}
-		p.mu.Lock()
-		p.sockets[url] = conn
-		p.mu.Unlock()
-		go p.readLoop(url, conn)
+	}
+	if graceTimer != nil {
+		graceTimer.Stop()
+	}
+
+	if connected == 0 {
+		p.Close()
+		if firstErr != nil {
+			return firstErr
+		}
+		return fmt.Errorf("failed to connect to any relay")
 	}
 	return nil
 }
@@ -178,9 +289,10 @@ func (p *RelayPool) handleMessage(url string, data []byte) {
 		q := p.queries[subID]
 		if q != nil {
 			q.eoseCount++
+			q.markFirstEOSE()
 			if q.eoseCount >= q.relayCount {
 				delete(p.queries, subID)
-				close(q.done)
+				q.markDone()
 			}
 		}
 		p.mu.Unlock()
@@ -305,6 +417,7 @@ func (p *RelayPool) Query(filter map[string]any) ([]*Event, error) {
 		subID:      subID,
 		eoseCount:  0,
 		relayCount: len(p.sockets),
+		firstEOSE:  make(chan struct{}),
 		done:       make(chan struct{}),
 	}
 	p.queries[subID] = q
@@ -318,25 +431,58 @@ func (p *RelayPool) Query(filter map[string]any) ([]*Event, error) {
 		p.mu.Unlock()
 		return nil, err
 	}
+	sent := 0
 	for _, c := range conns {
-		if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
-			delete(p.queries, subID)
-			p.mu.Unlock()
-			return nil, err
+		if err := c.WriteMessage(websocket.TextMessage, payload); err == nil {
+			sent++
 		}
 	}
+	if sent == 0 {
+		delete(p.queries, subID)
+		p.mu.Unlock()
+		return nil, fmt.Errorf("failed to send REQ to any connected relay")
+	}
+	q.relayCount = sent
 	p.mu.Unlock()
 
 	timer := time.NewTimer(time.Duration(p.timeoutMs) * time.Millisecond)
 	defer timer.Stop()
-	select {
-	case <-q.done:
-	case <-timer.C:
-		p.mu.Lock()
-		if p.queries[subID] == q {
-			delete(p.queries, subID)
+	var graceTimer *time.Timer
+	var graceCh <-chan time.Time
+	firstEOSE := q.firstEOSE
+waitLoop:
+	for {
+		select {
+		case <-q.done:
+			break waitLoop
+		case <-firstEOSE:
+			firstEOSE = nil
+			if sent > 1 {
+				grace := queryGraceAfterFirstEOSE
+				if full := time.Duration(p.timeoutMs) * time.Millisecond; grace > full {
+					grace = full
+				}
+				graceTimer = time.NewTimer(grace)
+				graceCh = graceTimer.C
+			}
+		case <-graceCh:
+			p.mu.Lock()
+			if p.queries[subID] == q {
+				delete(p.queries, subID)
+			}
+			p.mu.Unlock()
+			break waitLoop
+		case <-timer.C:
+			p.mu.Lock()
+			if p.queries[subID] == q {
+				delete(p.queries, subID)
+			}
+			p.mu.Unlock()
+			break waitLoop
 		}
-		p.mu.Unlock()
+	}
+	if graceTimer != nil {
+		graceTimer.Stop()
 	}
 	q.mu.Lock()
 	events := q.events
@@ -357,11 +503,7 @@ func (p *RelayPool) Close() {
 	}
 	p.sockets = map[string]*websocket.Conn{}
 	for _, q := range p.queries {
-		select {
-		case <-q.done:
-		default:
-			close(q.done)
-		}
+		q.markDone()
 	}
 	p.queries = map[string]*pendingQuery{}
 	for _, w := range p.publishes {

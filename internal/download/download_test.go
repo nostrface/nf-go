@@ -1,15 +1,19 @@
 package download
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -365,5 +369,176 @@ func TestDownloadModelFilesTamperedMirrorFailoverAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir2, "weights.bin")); !os.IsNotExist(err) {
 		t.Fatal("corrupt bytes must be removed when all mirrors fail SHA-256 verification")
+	}
+}
+
+func makeRangeServer(t *testing.T, payload []byte) (*httptest.Server, *[]string, *sync.Mutex) {
+	t.Helper()
+	var mu sync.Mutex
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		mu.Lock()
+		ranges = append(ranges, rng)
+		mu.Unlock()
+		if !strings.HasPrefix(rng, "bytes=") {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		spec := strings.TrimPrefix(rng, "bytes=")
+		parts := strings.SplitN(spec, "-", 2)
+		start, err1 := strconv.Atoi(parts[0])
+		end := len(payload) - 1
+		if parts[1] != "" {
+			var err2 error
+			end, err2 = strconv.Atoi(parts[1])
+			if err2 != nil {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+		}
+		if err1 != nil || start < 0 || end >= len(payload) || start > end {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		slice := payload[start : end+1]
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(slice)
+	}))
+	return srv, &ranges, &mu
+}
+
+func TestDownloadFileParallelRangeChunksAndCleansBitmap(t *testing.T) {
+	payload := make([]byte, 200*1024+137)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) % 251)
+	}
+	srv, ranges, mu := makeRangeServer(t, payload)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "shard-00001.safetensors")
+	var progress bytes.Buffer
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/shard.bin", dest, sha256Hex(payload), Options{
+		FileSize:         int64(len(payload)),
+		ParallelConns:    4,
+		ChunkSize:        32 * 1024,
+		MinParallelBytes: 64 * 1024,
+		ProgressWriter:   &progress,
+		ProgressLabel:    "[1/1] shard-00001.safetensors",
+	})
+	if err != nil {
+		t.Fatalf("DownloadFile parallel: %v", err)
+	}
+	if st != StatusVerified {
+		t.Fatalf("status = %s, want verified", st)
+	}
+	if size != int64(len(payload)) {
+		t.Fatalf("size = %d, want %d", size, len(payload))
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded bytes mismatch (err=%v, len=%d)", err, len(got))
+	}
+	if _, err := os.Stat(dest + ".part"); !os.IsNotExist(err) {
+		t.Fatal(".part must be removed after parallel completion")
+	}
+	if _, err := os.Stat(dest + ".part.chunks"); !os.IsNotExist(err) {
+		t.Fatal(".part.chunks bitmap must be cleaned up after parallel completion")
+	}
+	mu.Lock()
+	gotRanges := append([]string(nil), (*ranges)...)
+	mu.Unlock()
+	// 1 probe (bytes=0-0) + 7 chunks (ceil(204937 / 32768) = 7)
+	if len(gotRanges) != 8 {
+		t.Fatalf("expected 1 probe + 7 chunk range requests = 8, got %d: %v", len(gotRanges), gotRanges)
+	}
+	if !strings.Contains(progress.String(), "parallel Range") || !strings.Contains(progress.String(), "verified") {
+		t.Fatalf("expected progress output on ProgressWriter, got: %q", progress.String())
+	}
+}
+
+func TestDownloadFileParallelResumeSkipsCompletedChunks(t *testing.T) {
+	const chunkSize = 32 * 1024
+	payload := make([]byte, 4*chunkSize)
+	for i := range payload {
+		payload[i] = byte((i*17 + 3) % 253)
+	}
+	srv, ranges, mu := makeRangeServer(t, payload)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "resume.safetensors")
+
+	// Pre-populate .part with chunks 0 and 1 intact, chunks 2 and 3 zeroed.
+	partial := make([]byte, len(payload))
+	copy(partial[:2*chunkSize], payload[:2*chunkSize])
+	if err := os.WriteFile(dest+".part", partial, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bm := make([]byte, bitmapHeaderLen+4)
+	copy(bm[:5], bitmapMagic[:])
+	binary.BigEndian.PutUint64(bm[5:13], uint64(len(payload)))
+	binary.BigEndian.PutUint64(bm[13:21], uint64(chunkSize))
+	bm[bitmapHeaderLen+0] = 1
+	bm[bitmapHeaderLen+1] = 1
+	if err := os.WriteFile(dest+".part.chunks", bm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/resume.bin", dest, sha256Hex(payload), Options{
+		FileSize:         int64(len(payload)),
+		ParallelConns:    2,
+		ChunkSize:        chunkSize,
+		MinParallelBytes: chunkSize,
+		ProgressWriter:   &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("DownloadFile parallel resume: %v", err)
+	}
+	if st != StatusVerified || size != int64(len(payload)) {
+		t.Fatalf("got (%s, %d), want (verified, %d)", st, size, len(payload))
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("resumed bytes mismatch (err=%v)", err)
+	}
+	mu.Lock()
+	gotRanges := append([]string(nil), (*ranges)...)
+	mu.Unlock()
+	// 1 probe + ONLY 2 remaining chunks (chunks 2 and 3)
+	if len(gotRanges) != 3 {
+		t.Fatalf("expected 1 probe + 2 remaining chunks = 3 requests, got %d: %v", len(gotRanges), gotRanges)
+	}
+}
+
+func TestDownloadFileParallelFallbackWhenServerIgnoresRange(t *testing.T) {
+	payload := make([]byte, 80*1024)
+	for i := range payload {
+		payload[i] = byte(i % 239)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK) // ignores Range header
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "norange.bin")
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/norange.bin", dest, sha256Hex(payload), Options{
+		FileSize:         int64(len(payload)),
+		ParallelConns:    4,
+		ChunkSize:        16 * 1024,
+		MinParallelBytes: 32 * 1024,
+		ProgressWriter:   &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("DownloadFile fallback: %v", err)
+	}
+	if st != StatusVerified || size != int64(len(payload)) {
+		t.Fatalf("got (%s, %d), want (verified, %d)", st, size, len(payload))
 	}
 }

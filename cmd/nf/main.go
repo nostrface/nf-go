@@ -16,8 +16,9 @@ import (
 
 	"github.com/nostrface/nf-go/internal/cli"
 
-	// internal/cmd registers the subcommand stubs.
+	// internal/cmd registers the subcommand hooks; internal/netutil wires ALL_PROXY (socks5h).
 	_ "github.com/nostrface/nf-go/internal/cmd"
+	_ "github.com/nostrface/nf-go/internal/netutil"
 )
 
 type errOut struct {

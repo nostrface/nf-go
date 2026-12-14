@@ -8,10 +8,15 @@
 //	["webseed", base]          → base + <relpath>            (legacy layout),
 //	                            then base + <torrentName>/<relpath> (BEP-19)
 //
-// Downloads stream into <dest>.part and resume via `Range: bytes=<n>-` when
-// the partial file already exists and the server answers 206. Bytes are
-// hashed with SHA-256 as they stream and compared with the kind-2003
-// event's `sha256` tag (the trust boundary): mismatch → tampered.
+// For large files (>= 16 MiB by default) on servers supporting HTTP 206 Range
+// requests, downloads fan out across parallel Range chunk workers (default 8,
+// configurable via NF_WEBSEED_CONNS / OW_WEBSEED_CONNS) into <dest>.part with
+// a crash-resumable <dest>.part.chunks bitmap. Smaller files or servers
+// without Range support stream sequentially into <dest>.part and resume via
+// `Range: bytes=<n>-`.
+//
+// Bytes are hashed with SHA-256 and compared with the kind-2003 event's
+// `sha256` tag (the trust boundary): mismatch → tampered.
 //
 // Authorization: Bearer $HF_TOKEN is attached only for hosts
 // huggingface.co / hf.co (gated HF repos).
@@ -20,6 +25,7 @@ package download
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -27,8 +33,27 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	// Ensure http.DefaultTransport honors ALL_PROXY (including socks5h://).
+	_ "github.com/nostrface/nf-go/internal/netutil"
 )
+
+const (
+	defaultParallelConns    = 8
+	maxParallelConns        = 32
+	defaultChunkSize        = 8 * 1024 * 1024  // 8 MiB per Range chunk
+	defaultMinParallelBytes = 16 * 1024 * 1024 // 16 MiB threshold
+	defaultProgressInterval = 5 * time.Second
+	chunkRetries            = 3
+	bitmapHeaderLen         = 5 + 8 + 8 // "NFCH1" + uint64(total) + uint64(chunkSize)
+)
+
+var bitmapMagic = [5]byte{'N', 'F', 'C', 'H', '1'}
 
 // WebSeed is a published `["webseed", url, "flat"]` event tag.
 type WebSeed struct {
@@ -45,9 +70,9 @@ type File struct {
 
 // Status values for Result.
 const (
-	StatusVerified         = "verified"
+	StatusVerified        = "verified"
 	StatusTampered        = "tampered"
-	StatusMissing        = "missing"
+	StatusMissing         = "missing"
 	StatusNoHashPublished = "no-hash-published"
 )
 
@@ -63,7 +88,7 @@ type Result struct {
 	Source   string `json:"source,omitempty"` // "p2p" | "http"
 }
 
-// Options tunes downloadModelFiles / downloadFile.
+// Options tunes DownloadModelFiles / DownloadFile.
 type Options struct {
 	// TorrentName is the torrent's display name, used for the BEP-19
 	// base+<torrentName>/<relpath> fallback layout.
@@ -72,6 +97,24 @@ type Options struct {
 	Client *http.Client
 	// HFToken overrides the HF token; empty = read from the environment.
 	HFToken string
+	// FileSize is the expected byte length of the file being downloaded (0 = unknown).
+	FileSize int64
+	// ParallelConns overrides the number of parallel HTTP Range workers
+	// (0 = read NF_WEBSEED_CONNS / OW_WEBSEED_CONNS, default 8; 1 = single stream).
+	ParallelConns int
+	// ChunkSize overrides the per-chunk byte size for parallel Range downloads
+	// (0 = default 8 MiB).
+	ChunkSize int64
+	// MinParallelBytes overrides the minimum file size before parallel Range
+	// downloads engage (0 = default 16 MiB).
+	MinParallelBytes int64
+	// ProgressWriter receives periodic human-readable progress lines (nil =
+	// os.Stderr for files >= 1 MiB unless NF_NO_PROGRESS=1).
+	ProgressWriter io.Writer
+	// ProgressLabel overrides the file label shown in progress lines.
+	ProgressLabel string
+	// ProgressInterval overrides the periodic progress cadence (0 = 5s).
+	ProgressInterval time.Duration
 }
 
 // HFTokenFromEnv returns the HF token used for gated repos
@@ -81,6 +124,29 @@ func HFTokenFromEnv() string {
 		return t
 	}
 	return os.Getenv("HUGGING_FACE_HUB_TOKEN")
+}
+
+// WebSeedConnsFromEnv returns the configured parallel HTTP Range concurrency.
+func WebSeedConnsFromEnv() int {
+	for _, k := range []string{"NF_WEBSEED_CONNS", "OW_WEBSEED_CONNS"} {
+		if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil {
+				if n < 1 {
+					return 1
+				}
+				if n > maxParallelConns {
+					return maxParallelConns
+				}
+				return n
+			}
+		}
+	}
+	return defaultParallelConns
+}
+
+func progressDisabledByEnv() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("NF_NO_PROGRESS")))
+	return v == "1" || v == "true" || v == "yes"
 }
 
 // hfHosts are the only hosts that receive the Authorization header.
@@ -135,11 +201,431 @@ func WebSeedFileUrls(seed WebSeed, filePath, torrentName string) []string {
 	return out
 }
 
-// DownloadFile streams url into destPath, resuming from destPath+".part"
-// with `Range: bytes=<n>-` when a partial file exists, hashes the bytes with
-// SHA-256 and returns the verification status against expectedSha256.
-// Throws on HTTP failure.
-func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opts Options) (status string, size int64, err error) {
+func resolveProgressWriter(opts Options, fileSize int64) io.Writer {
+	if opts.ProgressWriter != nil {
+		return opts.ProgressWriter
+	}
+	if progressDisabledByEnv() {
+		return io.Discard
+	}
+	if fileSize >= 1<<20 {
+		return os.Stderr
+	}
+	return io.Discard
+}
+
+func humanBytes(n int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case n >= gib:
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(gib))
+	case n >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(mib))
+	case n >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func humanDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	secs := int64(d.Round(time.Second) / time.Second)
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	if secs < 3600 {
+		return fmt.Sprintf("%dm%02ds", secs/60, secs%60)
+	}
+	return fmt.Sprintf("%dh%02dm", secs/3600, (secs%3600)/60)
+}
+
+func parseContentRangeTotal(h string) (int64, bool) {
+	// Format: "bytes 0-0/12345"
+	slash := strings.LastIndexByte(h, '/')
+	if slash < 0 || slash+1 >= len(h) {
+		return 0, false
+	}
+	raw := strings.TrimSpace(h[slash+1:])
+	if raw == "*" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func probeRangeSupport(ctx context.Context, client *http.Client, rawURL, token string) (total int64, ok bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, false
+	}
+	for k, vs := range authHeadersFor(rawURL, token) {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	res, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusPartialContent {
+		return 0, false
+	}
+	return parseContentRangeTotal(res.Header.Get("Content-Range"))
+}
+
+func openOrInitBitmap(bitmapPath, partPath string, total, chunkSize int64, numChunks int) (*os.File, []byte, error) {
+	expectedLen := int64(bitmapHeaderLen + numChunks)
+	// Reuse existing bitmap only when .part already matches total size and the
+	// bitmap header matches total + chunkSize.
+	if pst, perr := os.Stat(partPath); perr == nil && pst.Size() == total {
+		if data, rerr := os.ReadFile(bitmapPath); rerr == nil && int64(len(data)) == expectedLen {
+			var magic [5]byte
+			copy(magic[:], data[:5])
+			gotTotal := int64(binary.BigEndian.Uint64(data[5:13]))
+			gotChunk := int64(binary.BigEndian.Uint64(data[13:21]))
+			if magic == bitmapMagic && gotTotal == total && gotChunk == chunkSize {
+				f, oerr := os.OpenFile(bitmapPath, os.O_RDWR, 0o644)
+				if oerr == nil {
+					bm := make([]byte, numChunks)
+					copy(bm, data[bitmapHeaderLen:])
+					return f, bm, nil
+				}
+			}
+		}
+	}
+
+	header := make([]byte, expectedLen)
+	copy(header[:5], bitmapMagic[:])
+	binary.BigEndian.PutUint64(header[5:13], uint64(total))
+	binary.BigEndian.PutUint64(header[13:21], uint64(chunkSize))
+	if err := os.WriteFile(bitmapPath, header, 0o644); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.OpenFile(bitmapPath, os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, make([]byte, numChunks), nil
+}
+
+func sha256FileSized(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func downloadFileParallel(
+	ctx context.Context,
+	client *http.Client,
+	rawURL, destPath, expectedSha256, token string,
+	total, chunkSize int64,
+	conns int,
+	progressW io.Writer,
+	label string,
+	interval time.Duration,
+) (string, int64, error) {
+	partPath := destPath + ".part"
+	bitmapPath := destPath + ".part.chunks"
+	if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
+		return "", 0, err
+	}
+
+	numChunks := int((total + chunkSize - 1) / chunkSize)
+	bmFile, bitmap, err := openOrInitBitmap(bitmapPath, partPath, total, chunkSize, numChunks)
+	if err != nil {
+		return "", 0, err
+	}
+	defer bmFile.Close()
+
+	partFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return "", 0, err
+	}
+	if st, serr := partFile.Stat(); serr != nil || st.Size() != total {
+		if terr := partFile.Truncate(total); terr != nil {
+			_ = partFile.Close()
+			return "", 0, terr
+		}
+	}
+
+	var alreadyDone int64
+	pending := make([]int, 0, numChunks)
+	for i := 0; i < numChunks; i++ {
+		start := int64(i) * chunkSize
+		end := start + chunkSize
+		if end > total {
+			end = total
+		}
+		if bitmap[i] == 1 {
+			alreadyDone += end - start
+		} else {
+			pending = append(pending, i)
+		}
+	}
+
+	var doneBytes atomic.Int64
+	doneBytes.Store(alreadyDone)
+	var sessionBytes atomic.Int64
+	started := time.Now()
+
+	if progressW != io.Discard {
+		if alreadyDone > 0 {
+			fmt.Fprintf(progressW, "[nf] resuming %s (%s / %s already on disk, %dx Range)\n",
+				label, humanBytes(alreadyDone), humanBytes(total), conns)
+		} else {
+			fmt.Fprintf(progressW, "[nf] pulling %s (%s, %dx parallel Range)\n",
+				label, humanBytes(total), conns)
+		}
+	}
+
+	// Periodic non-TTY progress reporter.
+	stopProgress := make(chan struct{})
+	var progressWG sync.WaitGroup
+	if progressW != io.Discard && len(pending) > 0 {
+		if interval <= 0 {
+			interval = defaultProgressInterval
+		}
+		progressWG.Add(1)
+		go func() {
+			defer progressWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopProgress:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					cur := doneBytes.Load()
+					elapsed := time.Since(started).Seconds()
+					rate := 0.0
+					if elapsed > 0 {
+						rate = float64(sessionBytes.Load()) / elapsed
+					}
+					pct := 100.0 * float64(cur) / float64(total)
+					eta := "—"
+					if rate > 1 && cur < total {
+						eta = humanDuration(time.Duration(float64(total-cur)/rate) * time.Second)
+					}
+					fmt.Fprintf(progressW, "[nf] %s: %s / %s (%.1f%%) · %.2f MB/s · ETA %s\n",
+						label, humanBytes(cur), humanBytes(total), pct, rate/(1024*1024), eta)
+				}
+			}
+		}()
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+
+	jobs := make(chan int, len(pending))
+	for _, idx := range pending {
+		jobs <- idx
+	}
+	close(jobs)
+
+	workers := conns
+	if workers > len(pending) {
+		workers = len(pending)
+	}
+	if workers < 1 && len(pending) > 0 {
+		workers = 1
+	}
+
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 64*1024)
+			for idx := range jobs {
+				if workerCtx.Err() != nil {
+					return
+				}
+				start := int64(idx) * chunkSize
+				end := start + chunkSize - 1
+				if end >= total {
+					end = total - 1
+				}
+				expectedLen := end - start + 1
+
+				var chunkErr error
+				for attempt := 0; attempt < chunkRetries; attempt++ {
+					if workerCtx.Err() != nil {
+						chunkErr = workerCtx.Err()
+						break
+					}
+					if attempt > 0 {
+						select {
+						case <-workerCtx.Done():
+							chunkErr = workerCtx.Err()
+							break
+						case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+						}
+					}
+					chunkErr = fetchAndWriteChunk(
+						workerCtx, client, rawURL, token, partFile,
+						start, end, expectedLen, buf, &doneBytes, &sessionBytes,
+					)
+					if chunkErr == nil {
+						break
+					}
+				}
+				if chunkErr != nil {
+					errOnce.Do(func() {
+						firstErr = chunkErr
+						cancelWorkers()
+					})
+					return
+				}
+				if _, werr := bmFile.WriteAt([]byte{1}, int64(bitmapHeaderLen+idx)); werr != nil {
+					errOnce.Do(func() {
+						firstErr = werr
+						cancelWorkers()
+					})
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(stopProgress)
+	progressWG.Wait()
+
+	if closeErr := partFile.Close(); closeErr != nil && firstErr == nil {
+		firstErr = closeErr
+	}
+	if firstErr != nil {
+		return "", 0, firstErr
+	}
+
+	// Verify full SHA-256 sequentially from disk before committing rename.
+	actual, hashedSize, err := sha256FileSized(partPath)
+	if err != nil {
+		return "", 0, err
+	}
+	_ = bmFile.Close()
+	_ = os.Remove(bitmapPath)
+
+	if err := os.Rename(partPath, destPath); err != nil {
+		return "", 0, err
+	}
+
+	var status string
+	if strings.EqualFold(actual, strings.ToLower(expectedSha256)) {
+		status = StatusVerified
+	} else {
+		status = StatusTampered
+	}
+	if progressW != io.Discard {
+		elapsed := time.Since(started).Seconds()
+		rate := 0.0
+		if elapsed > 0 {
+			rate = float64(sessionBytes.Load()) / elapsed / (1024 * 1024)
+		}
+		fmt.Fprintf(progressW, "[nf] %s %s (%s, %.2f MB/s)\n", status, label, humanBytes(hashedSize), rate)
+	}
+	return status, hashedSize, nil
+}
+
+func fetchAndWriteChunk(
+	ctx context.Context,
+	client *http.Client,
+	rawURL, token string,
+	partFile *os.File,
+	start, end, expectedLen int64,
+	buf []byte,
+	doneBytes, sessionBytes *atomic.Int64,
+) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	for k, vs := range authHeadersFor(rawURL, token) {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("HTTP %d for Range %d-%d of %s", res.StatusCode, start, end, rawURL)
+	}
+
+	offset := start
+	var written int64
+	rollback := func() {
+		if written > 0 {
+			doneBytes.Add(-written)
+			sessionBytes.Add(-written)
+		}
+	}
+	for {
+		n, rerr := res.Body.Read(buf)
+		if n > 0 {
+			if written+int64(n) > expectedLen {
+				rollback()
+				return fmt.Errorf("range chunk overflow for %s (%d-%d)", rawURL, start, end)
+			}
+			if _, werr := partFile.WriteAt(buf[:n], offset); werr != nil {
+				rollback()
+				return werr
+			}
+			offset += int64(n)
+			written += int64(n)
+			doneBytes.Add(int64(n))
+			sessionBytes.Add(int64(n))
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			rollback()
+			return rerr
+		}
+	}
+	if written != expectedLen {
+		rollback()
+		return fmt.Errorf("short range chunk for %s (%d-%d): got %d, want %d", rawURL, start, end, written, expectedLen)
+	}
+	return nil
+}
+
+// DownloadFile streams url into destPath, using parallel HTTP Range chunks for
+// large files on Range-capable servers (or resuming sequentially from
+// destPath+".part" with `Range: bytes=<n>-`), hashes the bytes with SHA-256,
+// and returns the verification status against expectedSha256.
+func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, opts Options) (status string, size int64, err error) {
 	client := opts.Client
 	if client == nil {
 		client = http.DefaultClient
@@ -149,7 +635,45 @@ func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opt
 		token = HFTokenFromEnv()
 	}
 
+	conns := opts.ParallelConns
+	if conns <= 0 {
+		conns = WebSeedConnsFromEnv()
+	}
+	if conns > maxParallelConns {
+		conns = maxParallelConns
+	}
+	chunkSize := opts.ChunkSize
+	if chunkSize <= 0 {
+		chunkSize = defaultChunkSize
+	}
+	minParallel := opts.MinParallelBytes
+	if minParallel <= 0 {
+		minParallel = defaultMinParallelBytes
+	}
+
+	label := opts.ProgressLabel
+	if label == "" {
+		label = filepath.Base(destPath)
+	}
+	progressW := resolveProgressWriter(opts, opts.FileSize)
+
+	// Engage parallel Range chunks when concurrency > 1 and expected file size
+	// meets the threshold (skipping extra probe for small files or unknown-size
+	// direct single-file calls).
+	if conns > 1 && opts.FileSize >= minParallel {
+		if probedTotal, ok := probeRangeSupport(ctx, client, rawURL, token); ok && probedTotal >= minParallel {
+			if opts.FileSize == 0 || probedTotal == opts.FileSize {
+				return downloadFileParallel(
+					ctx, client, rawURL, destPath, expectedSha256, token,
+					probedTotal, chunkSize, conns, progressW, label, opts.ProgressInterval,
+				)
+			}
+		}
+	}
+
+	// Single-stream download + Range resume path.
 	partPath := destPath + ".part"
+	_ = os.Remove(destPath + ".part.chunks")
 	if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
 		return "", 0, err
 	}
@@ -158,11 +682,11 @@ func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opt
 		existing = st.Size()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", 0, err
 	}
-	for k, vs := range authHeadersFor(url, token) {
+	for k, vs := range authHeadersFor(rawURL, token) {
 		for _, v := range vs {
 			req.Header.Add(k, v)
 		}
@@ -177,7 +701,7 @@ func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opt
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusPartialContent &&
 		!(res.StatusCode >= 200 && res.StatusCode < 300) {
-		return "", 0, fmt.Errorf("HTTP %d for %s", res.StatusCode, url)
+		return "", 0, fmt.Errorf("HTTP %d for %s", res.StatusCode, rawURL)
 	}
 	resume := existing > 0 && res.StatusCode == http.StatusPartialContent
 
@@ -208,15 +732,52 @@ func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opt
 	if resume {
 		written = existing
 	}
+	var sessionWritten int64
+	started := time.Now()
+	lastReport := started
+	interval := opts.ProgressInterval
+	if interval <= 0 {
+		interval = defaultProgressInterval
+	}
+	totalHint := opts.FileSize
+	if totalHint <= 0 && res.ContentLength > 0 {
+		if resume {
+			totalHint = existing + res.ContentLength
+		} else {
+			totalHint = res.ContentLength
+		}
+	}
+
 	buf := make([]byte, 32*1024)
 	for {
 		n, rerr := res.Body.Read(buf)
 		if n > 0 {
 			hash.Write(buf[:n])
 			written += int64(n)
+			sessionWritten += int64(n)
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				out.Close()
 				return "", 0, werr
+			}
+			if progressW != io.Discard && time.Since(lastReport) >= interval {
+				lastReport = time.Now()
+				elapsed := lastReport.Sub(started).Seconds()
+				rate := 0.0
+				if elapsed > 0 {
+					rate = float64(sessionWritten) / elapsed
+				}
+				if totalHint > 0 {
+					pct := 100.0 * float64(written) / float64(totalHint)
+					eta := "—"
+					if rate > 1 && written < totalHint {
+						eta = humanDuration(time.Duration(float64(totalHint-written)/rate) * time.Second)
+					}
+					fmt.Fprintf(progressW, "[nf] %s: %s / %s (%.1f%%) · %.2f MB/s · ETA %s\n",
+						label, humanBytes(written), humanBytes(totalHint), pct, rate/(1024*1024), eta)
+				} else {
+					fmt.Fprintf(progressW, "[nf] %s: %s · %.2f MB/s\n",
+						label, humanBytes(written), rate/(1024*1024))
+				}
 			}
 		}
 		if rerr == io.EOF {
@@ -239,6 +800,14 @@ func DownloadFile(ctx context.Context, url, destPath, expectedSha256 string, opt
 		status = StatusVerified
 	} else {
 		status = StatusTampered
+	}
+	if progressW != io.Discard {
+		elapsed := time.Since(started).Seconds()
+		rate := 0.0
+		if elapsed > 0 {
+			rate = float64(sessionWritten) / elapsed / (1024 * 1024)
+		}
+		fmt.Fprintf(progressW, "[nf] %s %s (%s, %.2f MB/s)\n", status, label, humanBytes(written), rate)
 	}
 	return status, written, nil
 }
@@ -274,7 +843,8 @@ func SafeJoin(dir, name string) (string, bool) {
 // the streamed SHA-256 against the event's sha256 tags.
 func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, dir string, opts Options) []Result {
 	results := make([]Result, 0, len(files))
-	for _, f := range files {
+	totalFiles := len(files)
+	for i, f := range files {
 		if f.Sha256 == "" {
 			results = append(results, Result{Name: f.Name, Status: StatusNoHashPublished})
 			continue
@@ -290,6 +860,12 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 		for _, w := range webSeeds {
 			candidates = append(candidates, WebSeedFileUrls(w, f.Name, opts.TorrentName)...)
 		}
+		fileOpts := opts
+		fileOpts.FileSize = f.Size
+		if fileOpts.ProgressLabel == "" {
+			fileOpts.ProgressLabel = fmt.Sprintf("[%d/%d] %s", i+1, totalFiles, f.Name)
+		}
+
 		var lastErr string
 		type tamperedInfo struct {
 			size int64
@@ -298,7 +874,7 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 		var lastTampered *tamperedInfo
 		done := false
 		for _, u := range candidates {
-			status, size, err := DownloadFile(ctx, u, dest, f.Sha256, opts)
+			status, size, err := DownloadFile(ctx, u, dest, f.Sha256, fileOpts)
 			if err != nil {
 				lastErr = err.Error()
 				continue

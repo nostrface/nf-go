@@ -177,3 +177,58 @@ func TestRelayPoolConnectFailure(t *testing.T) {
 	}
 	pool.Close()
 }
+
+func TestRelayPoolMultiRelayFastEOSEDoesNotStallOnSlowSecondary(t *testing.T) {
+	sk := fixedSecretKey()
+	ev, err := CreateModelEvent(sampleInput(), sk)
+	if err != nil {
+		t.Fatalf("CreateModelEvent: %v", err)
+	}
+	fast := newFakeRelay(t, ev, false)
+	defer fast.server.Close()
+	slow := newFakeRelay(t, nil, true) // accepts WS + REQ, never sends EOSE
+	defer slow.server.Close()
+
+	pool := NewRelayPool([]string{fast.url(t), slow.url(t)}, 8000)
+	if err := pool.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	start := time.Now()
+	events, err := pool.Query(map[string]any{"kinds": []int{2003}})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(events) != 1 || events[0].ID != ev.ID {
+		t.Fatalf("got %d events, want 1 (%s)", len(events), ev.ID)
+	}
+	if elapsed > 4*time.Second {
+		t.Errorf("Query stalled for %v on silent secondary relay; expected ~1.5s grace", elapsed)
+	}
+}
+
+func TestRelayPoolPartialConnectSucceedsWithOneLiveRelay(t *testing.T) {
+	sk := fixedSecretKey()
+	ev, err := CreateModelEvent(sampleInput(), sk)
+	if err != nil {
+		t.Fatalf("CreateModelEvent: %v", err)
+	}
+	fast := newFakeRelay(t, ev, false)
+	defer fast.server.Close()
+
+	pool := NewRelayPool([]string{"ws://127.0.0.1:1/", fast.url(t)}, 3000)
+	if err := pool.Connect(); err != nil {
+		t.Fatalf("Connect should succeed when at least one relay is reachable: %v", err)
+	}
+	defer pool.Close()
+
+	events, err := pool.Query(map[string]any{"kinds": []int{2003}})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+}
