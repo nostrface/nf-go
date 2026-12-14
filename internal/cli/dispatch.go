@@ -30,6 +30,8 @@ var USAGE = strings.Join([]string{
 	"  nf report <modelId> --type spam|mislabeled|malware|scam|other [--relay ws://a | --relays a,b]",
 	"  nf torznab --port 9117 --relay ws://a [--json]   (Torznab indexer at /api)",
 	"  nf serve|hf-proxy [--port 8765] [--cache-dir <path>] [--no-p2p] [--no-upstream] [--relay ws://...]   (local HF_ENDPOINT proxy)",
+	"  nf upgrade [--check] [--force] [--version vX.Y.Z]   (verify SHA-256 & self-update)",
+	"  nf version | --version",
 }, "\n")
 
 // Hook runs the deeper logic of one subcommand after dispatch validation.
@@ -65,7 +67,12 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 	if cmd == "auto-seed" {
 		cmd = "pledge"
 	}
+	if cmd == "--version" || cmd == "-V" {
+		cmd = "version"
+	}
 	switch cmd {
+	case "version", "upgrade", "update":
+		// no required positional arguments
 	case "publish":
 		if err := validatePublish(args); err != nil {
 			return 0, err

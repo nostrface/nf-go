@@ -16,6 +16,7 @@ type ParsedArgs struct {
 var defaultBooleanFlags = map[string]bool{
 	"json":                true,
 	"force":               true,
+	"check":               true,
 	"private":             true,
 	"resume":              true,
 	"dataset":             true,

@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/nostrface/nf-go/internal/cli"
+	"github.com/nostrface/nf-go/internal/update"
 
 	// internal/cmd registers the subcommand hooks; internal/netutil wires ALL_PROXY (socks5h).
 	_ "github.com/nostrface/nf-go/internal/cmd"
@@ -27,6 +28,13 @@ type errOut struct {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "upgrade", "update", "version", "--version", "-V", "help", "--help", "-h":
+		default:
+			update.CheckPassive(cli.Version, cli.Flavor, os.Stderr)
+		}
+	}
 	code, err := cli.Main(os.Args[1:], os.Stdout, os.Stderr)
 	if err != nil {
 		if writeErr := writeJSON(os.Stdout, errOut{OK: false, Error: err.Error()}); writeErr != nil {

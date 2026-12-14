@@ -46,8 +46,9 @@ jobs:
               EXT=".exe"
             fi
             OUT="dist/nf-${GOOS}-${GOARCH}${EXT}"
-            echo "Building ${OUT}..."
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$OUT" ./cmd/nf
+            VER="${GITHUB_REF_NAME#v}"
+            echo "Building ${OUT} (v${VER})..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w -X github.com/nostrface/nf-go/internal/cli.Version=${VER}" -o "$OUT" ./cmd/nf
           done
           (cd dist && sha256sum nf-* > SHA256SUMS)
           cat dist/SHA256SUMS
