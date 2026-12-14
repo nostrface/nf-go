@@ -228,6 +228,7 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		}
 	}
 
+	checkedExisting := false
 	engine := engineReport{Used: false}
 	if p2p && v1 != "" {
 		e, eerr := bt.NewEngine(opts.EngineOpts)
@@ -280,6 +281,7 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 					activeSeed = fres.Session
 				}
 				verified := download.VerifyAgainstEvent(toDownloadFiles(targetFiles), dirAbs)
+				checkedExisting = true
 				for i, vr := range verified {
 					if vr.Status == download.StatusVerified {
 						vr.Source = "p2p"
@@ -293,6 +295,20 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		}
 	} else if p2p && v1 == "" {
 		warnings = append(warnings, "event has no v1 infohash; BitTorrent engine skipped")
+	}
+
+	// Always skip files already present and SHA-256 verified on disk (even under --no-p2p or P2P failure).
+	if !checkedExisting {
+		verified := download.VerifyAgainstEvent(toDownloadFiles(targetFiles), dirAbs)
+		for i, vr := range verified {
+			if vr.Status == download.StatusVerified {
+				vr.Source = "cache"
+				results[i] = vr
+				if vr.Size >= 1<<20 && os.Getenv("NF_NO_PROGRESS") == "" {
+					fmt.Fprintf(os.Stderr, "[nf] cached %s (%d bytes · sha256 ok)\n", vr.Name, vr.Size)
+				}
+			}
+		}
 	}
 
 	// Collect any files still missing or tampered for HTTP WebSeed/IPFS fallback.

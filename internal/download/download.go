@@ -50,6 +50,9 @@ const (
 	defaultMinParallelBytes = 16 * 1024 * 1024 // 16 MiB threshold
 	defaultProgressInterval = 5 * time.Second
 	chunkRetries            = 3
+	chunkCallTimeout        = 180 * time.Second
+	probeRetries            = 3
+	probeCallTimeout        = 30 * time.Second
 	bitmapHeaderLen         = 5 + 8 + 8 // "NFCH1" + uint64(total) + uint64(chunkSize)
 )
 
@@ -264,33 +267,57 @@ func parseContentRangeTotal(h string) (int64, bool) {
 }
 
 func probeRangeSupport(ctx context.Context, client *http.Client, rawURL, token string) (total int64, ok bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return 0, false
-	}
-	for k, vs := range authHeadersFor(rawURL, token) {
-		for _, v := range vs {
-			req.Header.Add(k, v)
+	for attempt := 0; attempt < probeRetries; attempt++ {
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, false
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, probeCallTimeout)
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			cancel()
+			return 0, false
+		}
+		for k, vs := range authHeadersFor(rawURL, token) {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+		req.Header.Set("Range", "bytes=0-0")
+		res, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		_ = res.Body.Close()
+		cancel()
+		if res.StatusCode == http.StatusPartialContent {
+			if n, valid := parseContentRangeTotal(res.Header.Get("Content-Range")); valid {
+				return n, true
+			}
+			return 0, false
+		}
+		// Definitive non-Range response (e.g. 200 OK or 4xx): don't retry.
+		if res.StatusCode >= 200 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
+			return 0, false
 		}
 	}
-	req.Header.Set("Range", "bytes=0-0")
-	res, err := client.Do(req)
-	if err != nil {
-		return 0, false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	_ = res.Body.Close()
-	if res.StatusCode != http.StatusPartialContent {
-		return 0, false
-	}
-	return parseContentRangeTotal(res.Header.Get("Content-Range"))
+	return 0, false
 }
 
 func openOrInitBitmap(bitmapPath, partPath string, total, chunkSize int64, numChunks int) (*os.File, []byte, error) {
 	expectedLen := int64(bitmapHeaderLen + numChunks)
-	// Reuse existing bitmap only when .part already matches total size and the
+	pst, perr := os.Stat(partPath)
+	// Reuse existing bitmap when .part already matches total size and the
 	// bitmap header matches total + chunkSize.
-	if pst, perr := os.Stat(partPath); perr == nil && pst.Size() == total {
+	if perr == nil && pst.Size() == total {
 		if data, rerr := os.ReadFile(bitmapPath); rerr == nil && int64(len(data)) == expectedLen {
 			var magic [5]byte
 			copy(magic[:], data[:5])
@@ -311,6 +338,23 @@ func openOrInitBitmap(bitmapPath, partPath string, total, chunkSize int64, numCh
 	copy(header[:5], bitmapMagic[:])
 	binary.BigEndian.PutUint64(header[5:13], uint64(total))
 	binary.BigEndian.PutUint64(header[13:21], uint64(chunkSize))
+	bm := make([]byte, numChunks)
+
+	// Migrate a legacy sequential .part file (0 < size < total, no existing
+	// bitmap) by marking all complete contiguous chunks from byte 0 as done.
+	if perr == nil && pst.Size() > 0 && pst.Size() < total {
+		if _, berr := os.Stat(bitmapPath); os.IsNotExist(berr) {
+			complete := int(pst.Size() / chunkSize)
+			if complete > numChunks {
+				complete = numChunks
+			}
+			for i := 0; i < complete; i++ {
+				bm[i] = 1
+				header[bitmapHeaderLen+i] = 1
+			}
+		}
+	}
+
 	if err := os.WriteFile(bitmapPath, header, 0o644); err != nil {
 		return nil, nil, err
 	}
@@ -318,7 +362,7 @@ func openOrInitBitmap(bitmapPath, partPath string, total, chunkSize int64, numCh
 	if err != nil {
 		return nil, nil, err
 	}
-	return f, make([]byte, numChunks), nil
+	return f, bm, nil
 }
 
 func sha256FileSized(path string) (string, int64, error) {
@@ -562,7 +606,9 @@ func fetchAndWriteChunk(
 	buf []byte,
 	doneBytes, sessionBytes *atomic.Int64,
 ) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	chunkCtx, cancel := context.WithTimeout(ctx, chunkCallTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(chunkCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
@@ -894,7 +940,11 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 			_ = os.Remove(dest)
 		}
 		if !done {
+			warnW := resolveProgressWriter(fileOpts, f.Size)
 			if lastTampered != nil {
+				if warnW != io.Discard {
+					fmt.Fprintf(warnW, "[nf] warn: %s failed SHA-256 on all mirrors (last: %s)\n", f.Name, lastTampered.url)
+				}
 				results = append(results, Result{
 					Name:     f.Name,
 					Status:   StatusTampered,
@@ -904,6 +954,9 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 					Error:    "all webseed mirrors failed SHA-256 verification",
 				})
 			} else {
+				if warnW != io.Discard {
+					fmt.Fprintf(warnW, "[nf] warn: %s skipped (%s)\n", f.Name, lastErr)
+				}
 				results = append(results, Result{
 					Name: f.Name, Status: StatusMissing, Expected: f.Sha256, Error: lastErr,
 				})

@@ -542,3 +542,72 @@ func TestDownloadFileParallelFallbackWhenServerIgnoresRange(t *testing.T) {
 		t.Fatalf("got (%s, %d), want (verified, %d)", st, size, len(payload))
 	}
 }
+
+func TestDownloadFileParallelMigratesLegacySequentialPart(t *testing.T) {
+	const chunkSize = 32 * 1024
+	payload := make([]byte, 4*chunkSize)
+	for i := range payload {
+		payload[i] = byte((i*19 + 11) % 251)
+	}
+	srv, ranges, mu := makeRangeServer(t, payload)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "legacy.safetensors")
+
+	// Legacy sequential .part with 2.5 chunks written (no .part.chunks file).
+	if err := os.WriteFile(dest+".part", payload[:2*chunkSize+chunkSize/2], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var progress bytes.Buffer
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/legacy.bin", dest, sha256Hex(payload), Options{
+		FileSize:         int64(len(payload)),
+		ParallelConns:    2,
+		ChunkSize:        chunkSize,
+		MinParallelBytes: chunkSize,
+		ProgressWriter:   &progress,
+	})
+	if err != nil {
+		t.Fatalf("DownloadFile legacy migration: %v", err)
+	}
+	if st != StatusVerified || size != int64(len(payload)) {
+		t.Fatalf("got (%s, %d), want (verified, %d)", st, size, len(payload))
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("migrated bytes mismatch (err=%v)", err)
+	}
+	mu.Lock()
+	gotRanges := append([]string(nil), (*ranges)...)
+	mu.Unlock()
+	// 1 probe + ONLY chunks 2 and 3 (chunks 0 and 1 preserved from legacy .part)
+	if len(gotRanges) != 3 {
+		t.Fatalf("expected 1 probe + 2 remaining chunks = 3 requests, got %d: %v", len(gotRanges), gotRanges)
+	}
+	if !strings.Contains(progress.String(), "resuming") {
+		t.Fatalf("expected resuming log line, got %q", progress.String())
+	}
+}
+
+func TestDownloadModelFilesLogsWarnOnSkippedFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	var progress bytes.Buffer
+	res := DownloadModelFiles(
+		context.Background(),
+		[]File{{Name: "shard.bin", Size: 1024, Sha256: sha256Hex([]byte("x"))}},
+		[]WebSeed{{URL: srv.URL + "/", Flat: true}},
+		t.TempDir(),
+		Options{ProgressWriter: &progress},
+	)
+	if len(res) != 1 || res[0].Status != StatusMissing {
+		t.Fatalf("expected StatusMissing, got %+v", res)
+	}
+	if !strings.Contains(progress.String(), "[nf] warn: shard.bin skipped") {
+		t.Fatalf("expected stderr warning on skipped file, got %q", progress.String())
+	}
+}
