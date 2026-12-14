@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/nostrface/nf-go/internal/bt"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
 
@@ -108,39 +109,71 @@ func TestCrossSeedDryRunMatch(t *testing.T) {
 	}
 }
 
-func TestCrossSeedEngineUnavailableNonDaemon(t *testing.T) {
+func TestCrossSeedLiveSeedingNonDaemon(t *testing.T) {
 	isolateCrossSeedEnv(t)
 	dir := filepath.Join(t.TempDir(), "models")
-	_, size, digest := crossSeedFixture(t, dir, "model.gguf")
-	hash := strings.Repeat("f", 40)
+	abs, size, digest := crossSeedFixture(t, dir, "model.gguf")
+	built, err := bt.CreateHybridTorrent(bt.Options{
+		Name:        "engine-model",
+		Files:       []bt.FileSource{{Path: "model.gguf", FilePath: abs, Size: size}},
+		PieceLength: bt.SuggestPieceLength(size),
+		SHA256:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := built.InfoHashV1
 	ev := modelEventWithFiles(t, "acme/engine-model", hash, []nostr.ModelFile{
 		{Name: "model.gguf", Size: size, SHA256: digest},
 	})
 	relay := startCaptureRelay(t, ev)
 	staging := filepath.Join(t.TempDir(), "staging")
 
-	code, err, out := runHookCmd(t, "cross-seed", "--auto",
+	orig := signalChan
+	signalChan = func() <-chan os.Signal {
+		ch := make(chan os.Signal, 1)
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			ch <- syscall.SIGINT
+		}()
+		return ch
+	}
+	t.Cleanup(func() { signalChan = orig })
+
+	code, err, out := runHookCmd(t, "cross-seed", "--auto", "--no-dht",
 		"--dir", dir, "--relay", relay.url, "--staging-dir", staging)
-	if err != nil || code != 1 {
-		t.Fatalf("expected engine-unavailable exit 1, got code=%d err=%v out=%s", code, err, out)
+	if err != nil || code != 0 {
+		t.Fatalf("expected clean exit 0, got code=%d err=%v out=%s", code, err, out)
 	}
-	doc := decodeOut(t, out)
-	if doc["ok"] != false {
-		t.Fatalf("expected ok=false, got %s", out)
+	dec := json.NewDecoder(strings.NewReader(out))
+	var startDoc, stopDoc map[string]any
+	if err := dec.Decode(&startDoc); err != nil {
+		t.Fatalf("decode start doc: %v (out=%s)", err, out)
 	}
-	errStr, _ := doc["error"].(string)
-	if !strings.HasPrefix(errStr, "torrent engine unavailable") {
-		t.Fatalf("expected engine-unavailable error, got %v", doc["error"])
+	if err := dec.Decode(&stopDoc); err != nil {
+		t.Fatalf("decode stop doc: %v (out=%s)", err, out)
 	}
-	results := doc["results"].([]any)
+	if startDoc["ok"] != true || startDoc["seeding"] != true || startDoc["seedingCount"] != float64(1) {
+		t.Fatalf("expected active seeding doc, got %v", startDoc)
+	}
+	if startDoc["engine"] != "anacrolix/torrent" {
+		t.Fatalf("expected engine=anacrolix/torrent, got %v", startDoc["engine"])
+	}
+	if stopDoc["ok"] != true || stopDoc["stopped"] != true {
+		t.Fatalf("expected clean stop doc, got %v", stopDoc)
+	}
+	results := startDoc["results"].([]any)
 	item := results[0].(map[string]any)
 	if item["status"] != "seeding" {
 		t.Fatalf("expected staged status=seeding, got %v", item)
 	}
-	// the staging tree must contain a symlink for the matched file
+	// the staging tree must contain a symlink for the matched file and a cached .nostrface.torrent
 	link := filepath.Join(staging, hash, "model.gguf")
 	if fi, lerr := os.Lstat(link); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("expected staged symlink at %s: %v", link, lerr)
+	}
+	if _, serr := os.Stat(filepath.Join(staging, hash, ".nostrface.torrent")); serr != nil {
+		t.Fatalf("expected cached .nostrface.torrent: %v", serr)
 	}
 }
 

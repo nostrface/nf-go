@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nostrface/nf-go/internal/bt"
 	"github.com/nostrface/nf-go/internal/cli"
@@ -19,8 +21,7 @@ import (
 //	                [--author npub]... [--tracker url]... [--relay ws://...]
 //
 // Scans a local Hugging Face Hub cache and turns complete snapshots into
-// seeds matched against kind-2003 events. No Go BitTorrent engine exists,
-// so the seeding tail emits the TS engine-unavailable shape and exits 1.
+// seeds matched against kind-2003 events using the native Go BitTorrent engine.
 
 func init() { cli.Hooks["seed-hf-cache"] = runSeedHfCache }
 
@@ -516,13 +517,67 @@ func runSeedHfCache(a *cli.ParsedArgs) (int, error) {
 		return 0, nil
 	}
 
-	// seed-hf-cache.ts:512 — engine-unavailable tail.
-	out := map[string]any{
-		"ok":       false,
-		"cacheDir": cacheDir,
-		"error":    "torrent engine unavailable: " + noEngineReason,
-		"results":  results,
+	engOpts, err := engineOptionsFromArgs(a)
+	if err != nil {
+		return 0, err
 	}
-	_ = writeJSONCompact(os.Stdout, out)
-	return 1, nil
+	seedRatio, seedTime, err := seedStopParams(a)
+	if err != nil {
+		return 0, err
+	}
+	sig := signalChan()
+
+	eng, err := bt.NewEngine(engOpts)
+	if err != nil {
+		_ = writeJSONCompact(os.Stdout, map[string]any{
+			"ok":       false,
+			"cacheDir": cacheDir,
+			"error":    "torrent engine unavailable: " + err.Error(),
+			"results":  results,
+		})
+		return 1, nil
+	}
+	defer eng.Close()
+
+	sessions := make([]*bt.SeedSession, 0, len(toSeed))
+	defer func() {
+		for _, s := range sessions {
+			s.Stop()
+		}
+	}()
+	for _, item := range toSeed {
+		sess, serr := eng.Seed(context.Background(), item.torrent, item.snap.SnapshotDir, trackersForPublish, false)
+		if serr != nil || !sess.Complete() {
+			if sess != nil {
+				sess.Stop()
+			}
+			continue
+		}
+		sessions = append(sessions, sess)
+	}
+	started := time.Now()
+	_ = writeJSON(os.Stdout, map[string]any{
+		"ok":           true,
+		"seeding":      true,
+		"cacheDir":     cacheDir,
+		"scanned":      len(snapshots),
+		"seedingCount": len(sessions),
+		"engine":       eng.Name(),
+		"transports":   eng.Transports(),
+		"port":         eng.ListenPort(),
+		"results":      results,
+	})
+	if len(sessions) == 0 {
+		return 0, nil
+	}
+	uploaded, reason := waitForSeedSessions(sessions, seedRatio, seedTime, sig)
+	_ = writeJSON(os.Stdout, map[string]any{
+		"ok":       true,
+		"seeded":   true,
+		"stopped":  true,
+		"reason":   reason,
+		"uploaded": uploaded,
+		"ms":       time.Since(started).Milliseconds(),
+	})
+	return 0, nil
 }

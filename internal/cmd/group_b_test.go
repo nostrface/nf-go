@@ -121,11 +121,11 @@ func TestSeedNoV1InfoHash(t *testing.T) {
 	}
 }
 
-// TestSeedTorrentFileMatchAndEngineUnavailable builds a real hybrid torrent
-// for a local dir, indexes it as a kind-2003 event on a fake relay, and
-// checks that seed matches the .torrent file but reports the Go
-// engine-unavailable tail (no seeder exists in this build).
-func TestSeedTorrentFileMatchAndEngineUnavailable(t *testing.T) {
+// TestSeedTorrentFileMatchAndSeeds builds a real hybrid torrent for a local
+// dir, indexes it as a kind-2003 event on a fake relay, and verifies that
+// `nf seed` matches the .torrent file, verifies pieces via anacrolix/torrent,
+// and exits cleanly on SIGINT.
+func TestSeedTorrentFileMatchAndSeeds(t *testing.T) {
 	dir := t.TempDir()
 	f1 := testModelFile(t, dir, "model.gguf", "weights one")
 	f2 := testModelFile(t, dir, "readme.txt", "hello")
@@ -153,17 +153,37 @@ func TestSeedTorrentFileMatchAndEngineUnavailable(t *testing.T) {
 		}, "rev1")
 	relayURL := startFakeRelay(t, ev)
 
-	code, err, out := runHookOut(t, "seed", dir, "--id", "acme/test-model", "--relay", relayURL)
+	orig := signalChan
+	signalChan = func() <-chan os.Signal {
+		ch := make(chan os.Signal, 1)
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			ch <- syscall.SIGINT
+		}()
+		return ch
+	}
+	t.Cleanup(func() { signalChan = orig })
+
+	code, err, out := runHookOut(t, "seed", dir, "--id", "acme/test-model", "--relay", relayURL, "--no-dht")
 	if err != nil {
 		t.Fatalf("unexpected hook error: %v", err)
 	}
-	if code != 1 {
-		t.Fatalf("expected exit 1 (engine unavailable), got %d (out=%s)", code, out)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (out=%s)", code, out)
 	}
-	doc := decodeOut(t, out)
-	errStr, _ := doc["error"].(string)
-	if !strings.HasPrefix(errStr, "torrent engine unavailable: ") {
-		t.Fatalf("expected engine-unavailable error, got %s", out)
+	dec := json.NewDecoder(strings.NewReader(out))
+	var startDoc, stopDoc map[string]any
+	if err := dec.Decode(&startDoc); err != nil {
+		t.Fatalf("decode start doc: %v (out=%s)", err, out)
+	}
+	if err := dec.Decode(&stopDoc); err != nil {
+		t.Fatalf("decode stop doc: %v (out=%s)", err, out)
+	}
+	if startDoc["ok"] != true || startDoc["seeding"] != true || startDoc["engine"] != "anacrolix/torrent" {
+		t.Fatalf("unexpected start doc: %v", startDoc)
+	}
+	if stopDoc["ok"] != true || stopDoc["seeded"] != true || stopDoc["stopped"] != true {
+		t.Fatalf("unexpected stop doc: %v", stopDoc)
 	}
 }
 

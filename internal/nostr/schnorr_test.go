@@ -15,15 +15,15 @@ func TestSchnorrSignVerifyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PublicKey: %v", err)
 	}
-	msg := []byte("open-weights nostr test message")
-	sig, err := Sign(sk, msg)
+	msg := sha256.Sum256([]byte("open-weights nostr test message"))
+	sig, err := Sign(sk, msg[:])
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
 	if len(sig) != 64 {
 		t.Fatalf("signature length = %d, want 64", len(sig))
 	}
-	if !Verify(pk, msg, sig) {
+	if !Verify(pk, msg[:], sig) {
 		t.Fatal("Verify rejected a valid signature")
 	}
 }
@@ -31,41 +31,42 @@ func TestSchnorrSignVerifyRoundTrip(t *testing.T) {
 func TestSchnorrRejectsTamperedSignature(t *testing.T) {
 	sk, _ := GenerateSecretKey()
 	pk, _ := PublicKey(sk)
-	msg := []byte("tamper test")
-	sig, err := Sign(sk, msg)
+	msg := sha256.Sum256([]byte("tamper test"))
+	otherMsg := sha256.Sum256([]byte("other message"))
+	sig, err := Sign(sk, msg[:])
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	if !Verify(pk, msg, sig) {
+	if !Verify(pk, msg[:], sig) {
 		t.Fatal("baseline Verify failed")
 	}
 	// flip one bit in s
 	bad := bytes.Clone(sig)
 	bad[40] ^= 0x01
-	if Verify(pk, msg, bad) {
+	if Verify(pk, msg[:], bad) {
 		t.Error("Verify accepted a tampered signature (s bit flipped)")
 	}
 	// flip one bit in r
 	bad2 := bytes.Clone(sig)
 	bad2[10] ^= 0x80
-	if Verify(pk, msg, bad2) {
+	if Verify(pk, msg[:], bad2) {
 		t.Error("Verify accepted a tampered signature (r bit flipped)")
 	}
 	// wrong message
-	if Verify(pk, []byte("other message"), sig) {
+	if Verify(pk, otherMsg[:], sig) {
 		t.Error("Verify accepted a signature over a different message")
 	}
 	// wrong public key
 	otherSk, _ := GenerateSecretKey()
 	otherPk, _ := PublicKey(otherSk)
-	if Verify(otherPk, msg, sig) {
+	if Verify(otherPk, msg[:], sig) {
 		t.Error("Verify accepted a signature under the wrong public key")
 	}
 	// malformed lengths
-	if Verify(pk[:31], msg, sig) {
+	if Verify(pk[:31], msg[:], sig) {
 		t.Error("Verify accepted a 31-byte pubkey")
 	}
-	if Verify(pk, msg, sig[:63]) {
+	if Verify(pk, msg[:], sig[:63]) {
 		t.Error("Verify accepted a 63-byte signature")
 	}
 }
@@ -77,16 +78,16 @@ func TestSchnorrDeterministicAcrossCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PublicKey: %v", err)
 	}
-	msg := []byte("same message")
-	sig1, err := Sign(sk[:], msg)
+	msg := sha256.Sum256([]byte("same message"))
+	sig1, err := Sign(sk[:], msg[:])
 	if err != nil {
 		t.Fatalf("Sign 1: %v", err)
 	}
-	sig2, err := Sign(sk[:], msg)
+	sig2, err := Sign(sk[:], msg[:])
 	if err != nil {
 		t.Fatalf("Sign 2: %v", err)
 	}
-	if !Verify(pk, msg, sig1) || !Verify(pk, msg, sig2) {
+	if !Verify(pk, msg[:], sig1) || !Verify(pk, msg[:], sig2) {
 		t.Fatal("one of two valid signatures failed verification")
 	}
 }

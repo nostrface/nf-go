@@ -1,6 +1,6 @@
 # nf-go — Go CLI for NostrFace
 
-Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, SHA-256 verification, BEP-47/52 hybrid torrent packing (libtorrent, OpenFace, and PirateFace `PACKING_SPEC.md` v1), Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
+Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching, SHA-256 verification, BEP-47/52 hybrid torrent packing (libtorrent, OpenFace, and PirateFace `PACKING_SPEC.md` v1), Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
 
 ## Build & Test
 
@@ -9,17 +9,16 @@ go build -o nf ./cmd/nf
 go test ./...
 ```
 
-## Current Status
+## Features
 
-- **Implemented & passing (11/11 packages):**
-  - `internal/bt`: Canonical bencode, BEP-52 Merkle trees, hybrid v1+v2 torrents, PirateFace `PACKING_SPEC.md` v1 (indexed `.pad/<n>-<len>`, 256 KiB–256 MiB ladder, 1-file multi-file), magnets.
-  - `internal/nostr`: NIP-01 relay pool, NIP-35 `kind:2003`, `kind:2004`, `kind:2005`, NIP-56 `kind:1984`, `nsec`/`npub` Bech32.
-  - `internal/download`: Pinned HTTPS WebSeed fetching with resume + streaming SHA-256 verification.
-  - `internal/hf`, `internal/catalog`, `internal/scrape`, `internal/torznab`, `internal/runrt`, `internal/cmd`, `test/e2e`.
-- **Next milestones before public release:**
-  1. Wire `github.com/anacrolix/torrent` (real TCP/uTP/DHT/tracker P2P engine with virtual BEP-47 `.pad/*` chunk store) so `nf pull`, `nf seed`, `nf cross-seed`, and `nf pledge` seed natively in Go.
-  2. Replace custom `math/big` Schnorr in `internal/nostr/schnorr.go` with constant-time `github.com/btcsuite/btcd/btcec/v2/schnorr`.
-  3. Port latest TS CLI features (`./<org>/<repo>` default pull dir, `--slice` BEP-47/52 partial slicing, `fileHashCache` watch-rescan dedup, immediate pledge seeding).
+- **Native BitTorrent P2P Engine (`internal/bt/engine.go`):** Powered by `github.com/anacrolix/torrent` (TCP, uTP, DHT, trackers, upload/download rate caps) with a virtual BEP-47 `.pad/*` chunk store (zero `.pad/` files written to disk).
+- **Audited Constant-Time Crypto (`internal/nostr/schnorr.go`):** BIP-340 Schnorr signing and verification via `github.com/btcsuite/btcd/btcec/v2/schnorr`.
+- **Full Packing & Cross-Seeding Parity (`internal/bt`, `internal/cmd`):**
+  - BEP-52 hybrid v1+v2 torrents, PirateFace `PACKING_SPEC.md` v1 indexed `.pad/<n>-<len>`, OpenFace & PirateFace piece-length ladders, and single-file multi-file fallback.
+  - Zero-duplication `nf cross-seed` across Hugging Face, Ollama, LM Studio, ModelScope, and OpenAgents (`~/.openagents/models`), with persistent `(dev:ino:size:mtime)` hash caching, failed-swarm memoization, and `.nostrface.torrent` caching.
+  - `nf pledge` autopilot community seeder with disk/bandwidth caps and systemd/launchd autostart.
+  - `nf pull <org>/<repo> --seed` (defaults to `./<org>/<repo>`) with P2P-first fetch and automatic SHA-256-verified HTTPS WebSeed fallback.
+- **Torznab & Relay Tooling (`internal/torznab`, `internal/scrape`, `internal/hf`, `internal/catalog`):** Drop-in Prowlarr/Jackett Torznab feed, UDP/HTTP tracker scraping, HF repo importing, and NIP-01 relay queries.
 
 ## License
 

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -11,9 +12,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/nostrface/nf-go/internal/bt"
 	"github.com/nostrface/nf-go/internal/cli"
 	"github.com/nostrface/nf-go/internal/download"
 	"github.com/nostrface/nf-go/internal/nostr"
@@ -24,15 +27,11 @@ import (
 //	nf cross-seed [--auto] [--dir <path>]... [--staging-dir <path>] [--dry-run]
 //	             [--watch <dur> | --daemon] [--filter substr] [--type model|dataset]
 //	             [--limit N] [--author npub]... [--tracker url]... [--relay ws://...]
+//	             [--upload-limit 10M] [--download-limit 50M] [--bt-port 51413] [--max-conns 55]
 //
-// Design decisions for the Go replica (no Go BitTorrent engine exists):
-//   - --upload-limit/--download-limit parse human-readable byte rates with
-//     the TS parseByteRate semantics (cli.ts:117: 5M/1024K/1.5G/10MB/s) and
-//     are enforced in the engine path: reported in the output and would cap
-//     the seeding rate; with no engine they participate in the
-//     engine-unavailable error path.
-//   - --daemon serves the scan/match loop until SIGINT/SIGTERM with a clean
-//     exit JSON instead of exiting with the engine-unavailable error.
+// Uses the native Go anacrolix/torrent engine with virtual BEP-47 .pad/* storage,
+// a persistent (dev:ino:size:mtime) file hash cache, and failed-swarm fingerprint
+// memoization so watch/daemon rescans perform zero redundant disk I/O.
 
 func init() { cli.Hooks["cross-seed"] = runCrossSeed }
 
@@ -245,8 +244,9 @@ func eventPubkey(ev *nostr.ParsedModelEvent) string {
 
 // scanLocalStoresForHashes mirrors scanLocalStoresForHashes (cross-seed.ts):
 // walk roots, pre-filter by exact byte size against the needed sha256 set,
-// dedupe by inode, fast-match Ollama sha256-<hex> blobs, else hash the file.
-func scanLocalStoresForHashes(roots []scanRoot, events []*nostr.ParsedModelEvent) (map[string]*localMatchedFile, scanSummaryOut) {
+// dedupe by inode, fast-match Ollama sha256-<hex> blobs, else hash the file
+// (memoized by dev:ino:size:mtime in hashCache across watch cycles).
+func scanLocalStoresForHashes(roots []scanRoot, events []*nostr.ParsedModelEvent, hashCache map[string]string) (map[string]*localMatchedFile, scanSummaryOut) {
 	needed := map[int64]map[string]bool{}
 	for _, ev := range events {
 		for _, f := range ev.Files {
@@ -350,11 +350,24 @@ func scanLocalStoresForHashes(roots []scanRoot, events []*nostr.ParsedModelEvent
 			if allSatisfied {
 				continue
 			}
-			digest, err := sha256File(targetPath)
-			if err != nil {
-				continue
+			cacheKey := fmt.Sprintf("%s:%d:%d", inodeKey, st.Size(), st.ModTime().UnixNano())
+			var digest string
+			if hashCache != nil {
+				if cached, hit := hashCache[cacheKey]; hit {
+					digest = cached
+				}
 			}
-			summary.FilesHashed++
+			if digest == "" {
+				var herr error
+				digest, herr = sha256File(targetPath)
+				if herr != nil {
+					continue
+				}
+				summary.FilesHashed++
+				if hashCache != nil {
+					hashCache[cacheKey] = digest
+				}
+			}
 			lower := strings.ToLower(digest)
 			if wantSet[lower] {
 				if _, dup := byHash[lower]; !dup {
@@ -478,21 +491,15 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 		watchMS = 30 * 60 * 1000 // 30m default for --daemon (cross-seed.ts)
 	}
 
-	uploadLimit := int64(0)
-	if v := cli.Flag(a, "upload-limit"); v != "" {
-		n, perr := cli.ParseByteRate(v, "upload-limit")
-		if perr != nil {
-			return 0, perr
-		}
-		uploadLimit = n
+	engOpts, err := engineOptionsFromArgs(a)
+	if err != nil {
+		return 0, err
 	}
-	downloadLimit := int64(0)
-	if v := cli.Flag(a, "download-limit"); v != "" {
-		n, perr := cli.ParseByteRate(v, "download-limit")
-		if perr != nil {
-			return 0, perr
-		}
-		downloadLimit = n
+	uploadLimit := engOpts.UploadLimit
+	downloadLimit := engOpts.DownloadLimit
+	seedRatio, seedTime, err := seedStopParams(a)
+	if err != nil {
+		return 0, err
 	}
 
 	limit := int64(0)
@@ -502,12 +509,11 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 	}
 	typ := cli.ModelTypeForCmd(a)
 	relays := resolveRelays(a)
+	extraTrackers := cli.FlagAll(a, "tracker")
 
 	// Install the SIGINT/SIGTERM handler BEFORE the blocking initial relay
-	// fetch (finding #7916): with the handler registered only after the first
-	// scanOnce, signals that arrived during the ~10-19s fetch window were
-	// swallowed (a background shell's inherited SIG_IGN) and the daemon
-	// appeared hung.
+	// fetch (finding #7916): signals arriving during the initial fetch stop
+	// the daemon cleanly instead of being swallowed.
 	sig := signalChan()
 
 	roots := discoverCrossSeedRoots(auto, dirs)
@@ -524,30 +530,97 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 
 	fmt.Fprintf(os.Stderr, "cross-seed: scanning %d store(s): %s\n", len(roots), rootsString(roots))
 
-	scanOnce := func(alreadyActive map[string]bool) (scanSummaryOut, []crossSeedResultOut, int) {
+	var mu sync.Mutex
+	var eng *bt.Engine
+	active := map[string]*bt.SeedSession{}
+	fileHashCache := map[string]string{}
+	failedSwarms := map[string]string{} // infoHash -> file fingerprint
+	closed := false
+
+	ensureEngine := func() (*bt.Engine, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return nil, errStr("engine closed")
+		}
+		if eng != nil {
+			return eng, nil
+		}
+		e, eerr := bt.NewEngine(engOpts)
+		if eerr != nil {
+			return nil, eerr
+		}
+		eng = e
+		return eng, nil
+	}
+	stopAll := func() int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		closed = true
+		list := make([]*bt.SeedSession, 0, len(active))
+		for _, s := range active {
+			list = append(list, s)
+		}
+		up := totalUploaded(list)
+		for k, s := range active {
+			s.Stop()
+			delete(active, k)
+		}
+		if eng != nil {
+			eng.Close()
+			eng = nil
+		}
+		return up
+	}
+	defer func() { _ = stopAll() }()
+
+	swarmFingerprint := func(ev *nostr.ParsedModelEvent, byHash map[string]*localMatchedFile) string {
+		parts := make([]string, 0, len(ev.Files))
+		for _, f := range ev.Files {
+			if local, ok := byHash[strings.ToLower(f.SHA256)]; ok {
+				parts = append(parts, f.Name+":"+local.AbsPath+":"+strings.ToLower(f.SHA256))
+			}
+		}
+		sort.Strings(parts)
+		return strings.Join(parts, "|")
+	}
+
+	scanOnce := func() (scanSummaryOut, []crossSeedResultOut, int) {
 		events := fetchCrossSeedEvents(relays)
 		eligible := filterEligibleEvents(events, typ, cli.Flag(a, "filter"), trustedAuthors(a))
-		if len(alreadyActive) > 0 {
+		if len(active) > 0 {
 			kept := eligible[:0]
 			for _, ev := range eligible {
-				if !alreadyActive[strings.ToLower(ev.InfoHashHex)] {
+				if _, running := active[strings.ToLower(ev.InfoHashHex)]; !running {
 					kept = append(kept, ev)
 				}
 			}
 			eligible = kept
 		}
-		byHash, summary := scanLocalStoresForHashes(roots, eligible)
+		byHash, summary := scanLocalStoresForHashes(roots, eligible, fileHashCache)
 		matched := matchCompleteSwarms(eligible, byHash, limit)
 
 		results := []crossSeedResultOut{}
-		ready := 0
+		newlySeeding := 0
 		for _, m := range matched {
+			ih := strings.ToLower(m.Event.InfoHashHex)
 			if dryRun {
 				results = append(results, crossSeedResultOut{
 					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
 					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
 					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
 					Sources: m.Sources, Status: "would-seed",
+				})
+				continue
+			}
+			fp := swarmFingerprint(m.Event, byHash)
+			if prevFP, failed := failedSwarms[ih]; failed && prevFP == fp {
+				results = append(results, crossSeedResultOut{
+					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+					Sources: m.Sources, Status: "mismatch",
+					Reason: "previously failed verification (unchanged files, skipped)",
 				})
 				continue
 			}
@@ -561,10 +634,85 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 				})
 				continue
 			}
-			// No Go BitTorrent engine exists, so the swarm cannot actually be
-			// announced/seeded; TS still reports status "seeding" here and the
-			// engine load fails afterwards (see runCrossSeed below).
-			ready++
+
+			// Fast path: reuse cached .nostrface.torrent if its v1 infohash still matches.
+			cachedPath := filepath.Join(swarmDir, ".nostrface.torrent")
+			var torrentBytes []byte
+			if raw, rerr := os.ReadFile(cachedPath); rerr == nil {
+				if v1, verr := torrentV1InfoHash(raw); verr == nil && v1 == ih {
+					torrentBytes = raw
+				}
+			}
+			if len(torrentBytes) == 0 {
+				match, _, merr := matchSeedTorrent(swarmDir, m.Event, "", "", 0)
+				if merr != nil {
+					failedSwarms[ih] = fp
+					results = append(results, crossSeedResultOut{
+						ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+						InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+						TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+						Sources: m.Sources, StagingDir: swarmDir, Status: "error", Reason: merr.Error(),
+					})
+					continue
+				}
+				if match == nil {
+					failedSwarms[ih] = fp
+					results = append(results, crossSeedResultOut{
+						ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+						InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+						TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+						Sources: m.Sources, StagingDir: swarmDir, Status: "mismatch",
+						Reason: "rebuilt torrent infohash did not match event",
+					})
+					continue
+				}
+				torrentBytes = match.Torrent
+				_ = os.WriteFile(cachedPath, torrentBytes, 0o644)
+			}
+
+			e, eerr := ensureEngine()
+			if eerr != nil {
+				results = append(results, crossSeedResultOut{
+					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+					Sources: m.Sources, StagingDir: swarmDir, Status: "error", Reason: eerr.Error(),
+				})
+				continue
+			}
+			trackers := mergeTrackers(m.Event.Trackers, extraTrackers)
+			sess, berr := e.Seed(context.Background(), torrentBytes, swarmDir, trackers, false)
+			if berr != nil {
+				failedSwarms[ih] = fp
+				results = append(results, crossSeedResultOut{
+					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+					Sources: m.Sources, StagingDir: swarmDir, Status: "error", Reason: berr.Error(),
+				})
+				continue
+			}
+			if !sess.Complete() {
+				sess.Stop()
+				failedSwarms[ih] = fp
+				results = append(results, crossSeedResultOut{
+					ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
+					InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
+					TotalSize: m.Event.TotalSize, FileCount: len(m.Event.Files),
+					Sources: m.Sources, StagingDir: swarmDir, Status: "mismatch",
+					Reason: fmt.Sprintf("verification failed (%d missing pieces)", sess.Missing()),
+				})
+				continue
+			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				sess.Stop()
+				continue
+			}
+			active[ih] = sess
+			mu.Unlock()
+			newlySeeding++
 			results = append(results, crossSeedResultOut{
 				ModelID: m.Event.ModelID, Type: m.Event.Type, InfoHash: m.Event.InfoHashHex,
 				InfoHashV2: m.Event.InfoHashV2, EventID: m.Event.Event.ID,
@@ -572,7 +720,7 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 				Sources: m.Sources, StagingDir: swarmDir, Status: "seeding",
 			})
 		}
-		return summary, results, ready
+		return summary, results, newlySeeding
 	}
 
 	// Run the initial blocking scan (relay fetch + local hashing) in a
@@ -586,7 +734,7 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 	scanStart := time.Now()
 	scanDone := make(chan scanOutcome, 1)
 	go func() {
-		s, r, n := scanOnce(map[string]bool{})
+		s, r, n := scanOnce()
 		scanDone <- scanOutcome{s, r, n}
 	}()
 	var summary scanSummaryOut
@@ -596,7 +744,7 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 	case outcome := <-scanDone:
 		summary, results, ready = outcome.summary, outcome.results, outcome.ready
 	case <-sig:
-		// Signal during the initial fetch: TS-style clean stop, exit 0.
+		// Signal during the initial fetch: clean stop, exit 0.
 		return emitJSON(map[string]any{
 			"ok":      true,
 			"daemon":  daemon,
@@ -606,24 +754,30 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 		}), nil
 	}
 
-	if dryRun || (ready == 0 && watchMS == 0) {
+	if dryRun || (ready == 0 && !daemon && watchMS == 0) {
 		return emitJSON(map[string]any{
 			"ok":           true,
 			"dryRun":       dryRun,
 			"stagingRoot":  stagingRoot,
 			"scan":         summary,
 			"matchedCount": len(results),
-			"seedingCount": 0,
+			"seedingCount": len(active),
 			"results":      results,
 		}), nil
 	}
 
+	engineName := "anacrolix/torrent"
+	var transports []string
+	listenPort := 0
+	if eng != nil {
+		engineName = eng.Name()
+		transports = eng.Transports()
+		listenPort = eng.ListenPort()
+	}
+
 	if daemon || watchMS > 0 {
-		// Watch/daemon mode: serve the scan/match loop until SIGINT/SIGTERM
-		// (TS runCrossSeed serves the loop whenever watchIntervalMs is set).
-		// With no Go engine there is nothing to seed, so cycles only rescan
-		// for newly downloaded weights and log engine-unavailable status.
-		fmt.Fprintf(os.Stderr, "cross-seed: daemon starting (watch %dms, upload-limit %d, download-limit %d)\n", watchMS, uploadLimit, downloadLimit)
+		fmt.Fprintf(os.Stderr, "cross-seed: daemon starting (watch %dms, upload-limit %d, download-limit %d, seeding=%d)\n",
+			watchMS, uploadLimit, downloadLimit, len(active))
 		_ = writeJSONErr(os.Stdout, map[string]any{
 			"ok":              true,
 			"daemon":          daemon,
@@ -633,22 +787,25 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 			"downloadLimit":   downloadLimit,
 			"scan":            summary,
 			"matchedCount":    len(results),
-			"seedingCount":    0,
-			"engine":          "unavailable",
+			"seedingCount":    len(active),
+			"engine":          engineName,
+			"transports":      transports,
+			"port":            listenPort,
 			"results":         results,
 		})
-		active := map[string]bool{}
 		cycles := 0
 		started := time.Now()
 		ticker := time.NewTicker(time.Duration(watchMS) * time.Millisecond)
 		defer ticker.Stop()
 		stopped := func(doneCycles int) int {
+			up := stopAll()
 			return emitJSON(map[string]any{
-				"ok":      true,
-				"daemon":  daemon,
-				"stopped": true,
-				"cycles":  doneCycles,
-				"ms":      time.Since(started).Milliseconds(),
+				"ok":       true,
+				"daemon":   daemon,
+				"stopped":  true,
+				"cycles":   doneCycles,
+				"uploaded": up,
+				"ms":       time.Since(started).Milliseconds(),
 			})
 		}
 		for {
@@ -657,20 +814,15 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 				return stopped(cycles), nil
 			case <-ticker.C:
 				cycles++
-				// Rescan in a goroutine so a signal during a blocking
-				// fetch stops the daemon immediately instead of waiting
-				// for the relay query timeout.
 				cycleDone := make(chan scanOutcome, 1)
 				go func() {
-					s, r, n := scanOnce(active)
+					s, r, n := scanOnce()
 					cycleDone <- scanOutcome{s, r, n}
 				}()
 				select {
 				case outcome := <-cycleDone:
-					fmt.Fprintf(os.Stderr, "cross-seed: watch rescan cycle %d: visited=%d matched=%d ready=%d (engine unavailable, not seeding)\n",
-						cycles, outcome.summary.FilesVisited, len(outcome.results), outcome.ready)
-					_ = outcome.summary
-					_ = outcome.results
+					fmt.Fprintf(os.Stderr, "cross-seed: watch rescan cycle %d: visited=%d hashed=%d newlySeeding=%d totalSeeding=%d\n",
+						cycles, outcome.summary.FilesVisited, outcome.summary.FilesHashed, outcome.ready, len(active))
 				case <-sig:
 					return stopped(cycles), nil
 				}
@@ -678,18 +830,37 @@ func runCrossSeed(a *cli.ParsedArgs) (int, error) {
 		}
 	}
 
-	// Non-daemon with ready swarms: the Go BitTorrent engine is unavailable,
-	// mirroring the TS engine-unavailable error shape (cross-seed.ts:635).
+	// Non-daemon mode with active swarms: announce and seed until SIGINT/SIGTERM,
+	// --seed-ratio, or --seed-time.
+	started := time.Now()
 	_ = writeJSON(os.Stdout, map[string]any{
-		"ok":            false,
-		"error":         "torrent engine unavailable: no Go BitTorrent engine (internal/bt has no seeder)",
+		"ok":            true,
+		"seeding":       true,
 		"stagingRoot":   stagingRoot,
 		"uploadLimit":   uploadLimit,
 		"downloadLimit": downloadLimit,
+		"engine":        engineName,
+		"transports":    transports,
+		"port":          listenPort,
 		"scan":          summary,
+		"matchedCount":  len(results),
+		"seedingCount":  len(active),
 		"results":       results,
 	})
-	return 1, nil
+	sessList := make([]*bt.SeedSession, 0, len(active))
+	for _, s := range active {
+		sessList = append(sessList, s)
+	}
+	uploaded, reason := waitForSeedSessions(sessList, seedRatio, seedTime, sig)
+	_ = stopAll()
+	return emitJSON(map[string]any{
+		"ok":       true,
+		"seeded":   true,
+		"stopped":  true,
+		"reason":   reason,
+		"uploaded": uploaded,
+		"ms":       time.Since(started).Milliseconds(),
+	}), nil
 }
 
 func rootsString(roots []scanRoot) string {

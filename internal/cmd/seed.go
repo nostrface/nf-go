@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nostrface/nf-go/internal/bt"
 	"github.com/nostrface/nf-go/internal/cli"
@@ -32,13 +34,9 @@ func init() { cli.Hooks["seed"] = runSeed }
 //   - otherwise a rebuild of the BEP-52 hybrid torrent from the event's file
 //     list (--piece-length or the size-based suggestion, name candidates).
 //
-// No Go BitTorrent engine exists (internal/bt has no seeder), so after a
-// successful metainfo match the CLI reports the TS engine-unavailable shape
-// and exits 1 (seed.ts loadEngine failure path).
-
-// noEngineReason is the reason appended to "torrent engine unavailable:"
-// because the Go replica has no BitTorrent seeder.
-const noEngineReason = "no Go BitTorrent engine (internal/bt has no seeder)"
+// 4. verify local data via the native Go anacrolix/torrent engine (virtual
+//    BEP-47 .pad/* storage) and announce/seed until SIGINT/SIGTERM,
+//    --seed-ratio, or --seed-time.
 
 // torrentV1InfoHash computes the SHA-1 of the re-encoded info dict,
 // mirroring infoHashesOf in TS engine/torrent-file.ts.
@@ -442,11 +440,66 @@ func runSeed(a *cli.ParsedArgs) (int, error) {
 		return 1, nil
 	}
 
-	// seed.ts loadEngine failure path: this Go build has no BitTorrent
-	// seeder, so seeding cannot start (the TS reference would emit the same
-	// engine-unavailable document and exit 1).
-	_ = writeJSONCompact(os.Stdout, jsonError{OK: false, Error: "torrent engine unavailable: " + noEngineReason})
-	return 1, nil
+	engOpts, err := engineOptionsFromArgs(a)
+	if err != nil {
+		return 0, err
+	}
+	seedRatio, seedTime, err := seedStopParams(a)
+	if err != nil {
+		return 0, err
+	}
+	sig := signalChan()
+
+	eng, err := bt.NewEngine(engOpts)
+	if err != nil {
+		_ = writeJSONCompact(os.Stdout, jsonError{OK: false, Error: "torrent engine unavailable: " + err.Error()})
+		return 1, nil
+	}
+	defer eng.Close()
+
+	trackers := mergeTrackers(p.Trackers, cli.FlagAll(a, "tracker"))
+	started := time.Now()
+	sess, err := eng.Seed(context.Background(), match.Torrent, absDir, trackers, false)
+	if err != nil {
+		_ = writeJSONCompact(os.Stdout, jsonError{OK: false, Error: "seed failed: " + err.Error()})
+		return 1, nil
+	}
+	defer sess.Stop()
+	if !sess.Complete() {
+		_ = writeJSON(os.Stdout, map[string]any{
+			"ok":            false,
+			"error":         fmt.Sprintf("local data failed torrent verification (%d piece(s) missing)", sess.Missing()),
+			"infoHash":      p.InfoHashHex,
+			"missingPieces": sess.Missing(),
+		})
+		return 1, nil
+	}
+
+	_ = writeJSON(os.Stdout, map[string]any{
+		"ok":         true,
+		"seeding":    true,
+		"modelId":    p.ModelID,
+		"infoHash":   p.InfoHashHex,
+		"infoHashV2": p.InfoHashV2,
+		"engine":     eng.Name(),
+		"transports": eng.Transports(),
+		"port":       eng.ListenPort(),
+		"dir":        absDir,
+		"matchedBy":  map[bool]string{true: "torrent-file", false: "rebuild"}[match.MatchedByFile],
+	})
+
+	uploaded, stopReason := waitForSeedSessions([]*bt.SeedSession{sess}, seedRatio, seedTime, sig)
+	_ = writeJSON(os.Stdout, map[string]any{
+		"ok":       true,
+		"seeded":   true,
+		"stopped":  true,
+		"reason":   stopReason,
+		"modelId":  p.ModelID,
+		"infoHash": p.InfoHashHex,
+		"uploaded": uploaded,
+		"ms":       time.Since(started).Milliseconds(),
+	})
+	return 0, nil
 }
 
 // tsIntSafe parses a TS Number()-style integer string; invalid → 0.

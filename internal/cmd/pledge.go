@@ -116,7 +116,8 @@ func pledgeDefaultDir() string {
 }
 
 // pledgeDirUsageBytes mirrors dirUsageBytes (pledge.ts:137): recursive sum of
-// real file bytes, ignoring symlinks so cross-seed trees don't double count.
+// real file bytes, ignoring symlinks and incomplete download artifacts (.part,
+// .incomplete, .tmp, .downloading).
 func pledgeDirUsageBytes(dir string) int64 {
 	var total int64
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
@@ -131,6 +132,12 @@ func pledgeDirUsageBytes(dir string) int64 {
 		}
 		if d.IsDir() {
 			return nil
+		}
+		name := d.Name()
+		for _, suf := range crossSeedSkipSuffixes {
+			if strings.HasSuffix(name, suf) {
+				return nil
+			}
 		}
 		if fi, err := d.Info(); err == nil {
 			total += fi.Size()
@@ -844,10 +851,14 @@ func runPledge(a *cli.ParsedArgs) (int, error) {
 	// Hand off cfg.dir + any local stores into the unified rate-limited
 	// BitTorrent seeder daemon (cross-seed --daemon with 30m watch).
 	csFlags := map[string][]string{
+		"daemon":       {"true"},
 		"watch":        {"30m"},
 		"upload-limit": {strconv.FormatInt(cfg.UploadLimitBytes, 10) + "B"},
 		"bt-port":      {strconv.Itoa(cfg.BtPort)},
 		"max-conns":    {strconv.Itoa(cfg.MaxConns)},
+	}
+	if len(cfg.Relays) > 0 {
+		csFlags["relay"] = append([]string(nil), cfg.Relays...)
 	}
 	if cfg.DownloadLimitBytes != nil {
 		csFlags["download-limit"] = []string{strconv.FormatInt(*cfg.DownloadLimitBytes, 10) + "B"}
