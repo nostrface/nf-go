@@ -160,10 +160,41 @@ func authHeadersFor(rawURL, token string) http.Header {
 	if token == "" {
 		return h
 	}
-	if u, err := url.Parse(rawURL); err == nil && hfHosts[strings.ToLower(u.Hostname())] {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return h
+	}
+	// Require HTTPS, no userinfo (prevents https://huggingface.co@evil.com), and exact HF host.
+	if !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return h
+	}
+	if hfHosts[strings.ToLower(u.Hostname())] {
 		h.Set("Authorization", "Bearer "+token)
 	}
 	return h
+}
+
+func clientWithSafeRedirects(base *http.Client) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
+	}
+	clone := *base
+	origCheck := base.CheckRedirect
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if origCheck != nil {
+			if err := origCheck(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		// Never forward Authorization to a non-HF or non-HTTPS redirect hop.
+		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil || !hfHosts[strings.ToLower(req.URL.Hostname())] {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return &clone
 }
 
 // encodeURIComponent percent-encodes a single path segment the same way
@@ -672,10 +703,7 @@ func fetchAndWriteChunk(
 // destPath+".part" with `Range: bytes=<n>-`), hashes the bytes with SHA-256,
 // and returns the verification status against expectedSha256.
 func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, opts Options) (status string, size int64, err error) {
-	client := opts.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
+	client := clientWithSafeRedirects(opts.Client)
 	token := opts.HFToken
 	if token == "" {
 		token = HFTokenFromEnv()
@@ -858,18 +886,24 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 	return status, written, nil
 }
 
-// SafeJoin resolves name under dir, refusing paths that escape it
-// (including absolute names, mirroring path.resolve semantics).
+// SafeJoin resolves name under dir, refusing empty paths, "." self-references,
+// absolute/drive-letter paths, null bytes, backslashes, or escaping segments.
 func SafeJoin(dir, name string) (string, bool) {
+	if name == "" || strings.ContainsAny(name, "\x00\\") {
+		return "", false
+	}
+	// Reject Windows drive-letter prefixes (e.g. C:foo or C:/foo) on all platforms.
+	if len(name) >= 2 && name[1] == ':' && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) {
+		return "", false
+	}
+	if strings.HasPrefix(name, "/") || filepath.IsAbs(name) {
+		return "", false
+	}
 	base, err := filepath.Abs(dir)
 	if err != nil {
 		return "", false
 	}
-	joined := name
-	if !filepath.IsAbs(name) {
-		joined = filepath.Join(base, name)
-	}
-	abs, err := filepath.Abs(joined)
+	abs, err := filepath.Abs(filepath.Join(base, name))
 	if err != nil {
 		return "", false
 	}
@@ -877,9 +911,8 @@ func SafeJoin(dir, name string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	// hf-192 parity: safeJoin rejects any relative path that starts with
-	// ".." (e.g. "..config"), not only ".." and "../" components.
-	if rel == "" || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	// Reject empty, "." (dir itself), or any path starting with ".." (e.g. "..config").
+	if rel == "" || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 		return "", false
 	}
 	return abs, true

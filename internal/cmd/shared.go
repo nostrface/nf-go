@@ -187,8 +187,15 @@ func resolveModelEvent(relays []string, modelID, revision string, authors []stri
 	return selectModelEvent(events, modelID, revision, authors)
 }
 
-// selectModelEvent picks the newest parsed event for modelID honouring
-// revision/authors (download.ts selectModelEvent).
+// OfficialNostrFacePubkey is the verified _@nostrface.co indexer pubkey.
+// When no explicit --author allowlist is provided, events from the official
+// publisher take priority over unknown pubkeys so untrusted keys cannot
+// hijack indexed models with a newer timestamp.
+const OfficialNostrFacePubkey = "abab7fb1838a7aa61cedb1398107651aba219b79c5835eb0c70b58a676d46742"
+
+// selectModelEvent picks the best parsed event for modelID honouring
+// revision/authors and preferring the official NostrFace publisher when no
+// explicit allowlist is set.
 func selectModelEvent(parsed []*nostr.ParsedModelEvent, modelID, revision string, authors []string) (*nostr.ParsedModelEvent, []string, error) {
 	var authorSet map[string]bool
 	if len(authors) > 0 {
@@ -222,7 +229,21 @@ func selectModelEvent(parsed []*nostr.ParsedModelEvent, modelID, revision string
 		if revision != "" && !revisionMatches(p.Revision, revision) {
 			continue
 		}
-		if selected == nil || p.Event.CreatedAt > selected.Event.CreatedAt {
+		if selected == nil {
+			selected = p
+			continue
+		}
+		if authorSet == nil {
+			pTrusted := strings.EqualFold(p.Event.Pubkey, OfficialNostrFacePubkey)
+			sTrusted := strings.EqualFold(selected.Event.Pubkey, OfficialNostrFacePubkey)
+			if pTrusted != sTrusted {
+				if pTrusted {
+					selected = p
+				}
+				continue
+			}
+		}
+		if p.Event.CreatedAt > selected.Event.CreatedAt {
 			selected = p
 		}
 	}
@@ -249,7 +270,7 @@ func normalizePubkey(p string) (string, error) {
 	if strings.HasPrefix(s, "npub1") {
 		b, err := nostr.DecodePublicKey(s)
 		if err == nil {
-			return nostr.EncodePublicKey(b)
+			return strings.ToLower(hex.EncodeToString(b)), nil
 		}
 	}
 	return "", fmt.Errorf("invalid author pubkey %q (expected npub1... or 64-hex)", p)

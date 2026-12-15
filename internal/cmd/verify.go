@@ -44,14 +44,24 @@ func runVerify(a *cli.ParsedArgs) (int, error) {
 		})
 		return 2, nil
 	}
+	for _, f := range parsed.Files {
+		if _, ok := download.SafeJoin(dir, f.Name); !ok {
+			writeJSONCompact(os.Stdout, jsonError{
+				OK:    false,
+				Error: "unsafe file path in event: " + f.Name,
+			})
+			return 2, nil
+		}
+	}
 	results := download.VerifyAgainstEvent(toDownloadFiles(parsed.Files), dir)
 	summary := download.Summarize(results)
+	ok := download.AllVerified(results)
 	code := 0
-	if summary.Tampered > 0 || summary.Missing > 0 {
+	if !ok {
 		code = 1
 	}
 	out := verifyOutput{
-		OK:       download.AllVerified(results),
+		OK:       ok,
 		ModelID:  parsed.ModelID,
 		InfoHash: parsed.InfoHashHex,
 		Summary:  summary,

@@ -118,6 +118,26 @@ func isLoopbackBind(host string) bool {
 	return loopbackHosts[strings.ToLower(strings.TrimSpace(host))]
 }
 
+// OfficialNostrFacePubkey is the verified _@nostrface.co indexer pubkey.
+const OfficialNostrFacePubkey = "abab7fb1838a7aa61cedb1398107651aba219b79c5835eb0c70b58a676d46742"
+
+var strictInfoHashRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+func isAllowedOrigin(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return loopbackHosts[strings.ToLower(u.Hostname())]
+}
+
 func isAllowedHostHeader(hostHeader string) bool {
 	if hostHeader == "" {
 		return true
@@ -330,10 +350,8 @@ func SelectProxyEvent(
 			}
 			if strings.HasPrefix(s, "npub1") {
 				if b, err := nostr.DecodePublicKey(s); err == nil {
-					if h, err := nostr.EncodePublicKey(b); err == nil {
-						authorSet[strings.ToLower(h)] = true
-						continue
-					}
+					authorSet[strings.ToLower(hex.EncodeToString(b))] = true
+					continue
 				}
 			}
 			authorSet[strings.ToLower(s)] = true
@@ -375,8 +393,16 @@ func SelectProxyEvent(
 		matches = exact
 	}
 
-	// Prefer newest event with SHA-256 file hashes published.
+	// Prefer official NostrFace publisher (when no explicit allowlist), then
+	// events with SHA-256 file hashes published, then newest timestamp.
 	sort.SliceStable(matches, func(i, j int) bool {
+		if authorSet == nil {
+			aTrusted := strings.EqualFold(matches[i].Event.Pubkey, OfficialNostrFacePubkey)
+			bTrusted := strings.EqualFold(matches[j].Event.Pubkey, OfficialNostrFacePubkey)
+			if aTrusted != bTrusted {
+				return aTrusted
+			}
+		}
 		aHash := hasAnySHA256(matches[i])
 		bHash := hasAnySHA256(matches[j])
 		if aHash != bHash {
@@ -729,13 +755,20 @@ func sha256FileHex(p string) (string, error) {
 }
 
 func (s *Server) ensureVerifiedFile(ctx context.Context, ev *nostr.ParsedModelEvent, fileEntry nostr.ParsedModelFile) (string, string, error) {
-	modelDir := filepath.Join(s.cacheDir, strings.ToLower(ev.InfoHashHex))
+	infoHash := strings.ToLower(ev.InfoHashHex)
+	if !strictInfoHashRe.MatchString(infoHash) {
+		return "", "", fmt.Errorf("invalid infohash: %q", ev.InfoHashHex)
+	}
+	if fileEntry.SHA256 == "" {
+		return "", "", fmt.Errorf("refusing to serve %s without a published SHA-256 hash", fileEntry.Name)
+	}
+	modelDir := filepath.Join(s.cacheDir, infoHash)
 	dest, ok := download.SafeJoin(modelDir, fileEntry.Name)
 	if !ok {
 		return "", "", fmt.Errorf("unsafe file path: %s", fileEntry.Name)
 	}
 
-	flightKey := strings.ToLower(ev.InfoHashHex) + ":" + fileEntry.Name
+	flightKey := infoHash + ":" + fileEntry.Name
 	s.flightMu.Lock()
 	if existing, ok := s.inFlight[flightKey]; ok {
 		s.flightMu.Unlock()
@@ -759,13 +792,13 @@ func (s *Server) ensureVerifiedFile(ctx context.Context, ev *nostr.ParsedModelEv
 }
 
 func (s *Server) fetchAndVerifyFile(ctx context.Context, ev *nostr.ParsedModelEvent, fileEntry nostr.ParsedModelFile, modelDir, dest string) (string, string, error) {
+	if fileEntry.SHA256 == "" {
+		return "", "", fmt.Errorf("refusing to serve %s without a published SHA-256 hash", fileEntry.Name)
+	}
 	// 1. Check local cache first (re-verify SHA-256 against signed event).
 	if st, err := os.Stat(dest); err == nil && st.Mode().IsRegular() {
 		sizeMatch := fileEntry.Size == 0 || st.Size() == fileEntry.Size
 		if sizeMatch {
-			if fileEntry.SHA256 == "" {
-				return dest, "cache", nil
-			}
 			if actual, herr := sha256FileHex(dest); herr == nil && strings.EqualFold(actual, fileEntry.SHA256) {
 				return dest, "cache", nil
 			}
@@ -967,8 +1000,8 @@ func (s *Server) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 
 // ServeHTTP handles incoming Hugging Face Hub HTTP requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if isLoopbackBind(s.host) && !isAllowedHostHeader(r.Host) {
-		sendJSON(w, http.StatusForbidden, map[string]any{"error": "Forbidden host header"})
+	if isLoopbackBind(s.host) && (!isAllowedHostHeader(r.Host) || !isAllowedOrigin(r)) {
+		sendJSON(w, http.StatusForbidden, map[string]any{"error": "Forbidden host or cross-site origin"})
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {

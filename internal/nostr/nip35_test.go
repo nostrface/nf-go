@@ -36,7 +36,7 @@ func sampleInput() ModelPublishInput {
 		Quantization: "Q4_K_M",
 		Params:       "70B",
 		Files: []ModelFile{
-			{Name: "llama-3-70b.Q4_K_M.gguf", Size: 1234567890, SHA256: "DEADBEEF", PiecesRoot: strings.Repeat("cd", 32)},
+			{Name: "llama-3-70b.Q4_K_M.gguf", Size: 1234567890, SHA256: strings.Repeat("DE", 32), PiecesRoot: strings.Repeat("cd", 32)},
 		},
 		WebSeeds:     []string{"http://seed.example.com/file"},
 		FlatWebSeeds: []string{"https://huggingface.co/meta-llama/Llama-3-70B/resolve/main"},
@@ -85,7 +85,7 @@ func TestCreateModelEventTagOrder(t *testing.T) {
 	if tags[16][3] != strings.Repeat("cd", 32) {
 		t.Errorf("file pieces root missing: %v", tags[16])
 	}
-	if tags[17][2] != "deadbeef" {
+	if tags[17][2] != strings.Repeat("de", 32) {
 		t.Errorf("sha256 tag not lowercased: %v", tags[17])
 	}
 }
@@ -143,7 +143,7 @@ func TestModelEventBuildParseRoundTrip(t *testing.T) {
 	if len(parsed.Files) != 1 || parsed.Files[0].Name != "llama-3-70b.Q4_K_M.gguf" || parsed.Files[0].Size != 1234567890 {
 		t.Fatalf("files = %+v", parsed.Files)
 	}
-	if parsed.Files[0].SHA256 != "deadbeef" {
+	if parsed.Files[0].SHA256 != strings.Repeat("de", 32) {
 		t.Errorf("file sha256 = %q", parsed.Files[0].SHA256)
 	}
 	if parsed.Files[0].PiecesRoot != strings.Repeat("cd", 32) {

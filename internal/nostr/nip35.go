@@ -167,9 +167,13 @@ type ModelPublishInput struct {
 	CreatedAt         *int64 // override created_at (seconds) for deterministic tests
 }
 
+const MaxFutureSkewSec = 600
+
 var (
-	infoHashRe = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
-	hex64Re2   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	infoHashRe       = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+	strictInfoHashRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+	hex64Re2         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	safeRevisionRe   = regexp.MustCompile(`^[0-9a-f]{40}$|^[A-Za-z0-9._-]{1,64}$`)
 )
 
 // BuildModelTags constructs the NIP-35 tag array in the exact order used by
@@ -346,6 +350,9 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 	if ev == nil || ev.Kind != ModelEventKind {
 		return nil, ErrInvalidModelEvent
 	}
+	if ev.CreatedAt > time.Now().Unix()+MaxFutureSkewSec {
+		return nil, ErrInvalidModelEvent
+	}
 	if !VerifyEvent(ev) {
 		return nil, ErrInvalidModelEvent
 	}
@@ -371,15 +378,25 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		title = first("t")
 	}
 	modelID := first("d")
-	infoHashHex := first("x")
+	infoHashHex := strings.ToLower(first("x"))
 	if title == "" || modelID == "" || infoHashHex == "" {
+		return nil, ErrInvalidModelEvent
+	}
+	if !strictInfoHashRe.MatchString(infoHashHex) {
+		return nil, ErrInvalidModelEvent
+	}
+	revision := first("revision")
+	if revision != "" && !safeRevisionRe.MatchString(revision) {
 		return nil, ErrInvalidModelEvent
 	}
 
 	sha256ByName := map[string]string{}
 	for _, t := range byTag("sha256") {
 		if len(t) >= 3 && t[1] != "" && t[2] != "" {
-			sha256ByName[t[1]] = strings.ToLower(t[2])
+			h := strings.ToLower(t[2])
+			if hex64Re2.MatchString(h) {
+				sha256ByName[t[1]] = h
+			}
 		}
 	}
 	var files []ParsedModelFile
@@ -388,7 +405,15 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		if len(t) >= 2 {
 			name = t[1]
 		}
-		size, _ := strconv.ParseInt(tagAt(t, 2), 10, 64)
+		rawSize := tagAt(t, 2)
+		var size int64
+		if rawSize != "" {
+			parsedSize, serr := strconv.ParseInt(rawSize, 10, 64)
+			if serr != nil || parsedSize < 0 {
+				return nil, ErrInvalidModelEvent
+			}
+			size = parsedSize
+		}
 		f := ParsedModelFile{Name: name, Size: size}
 		if sha, ok := sha256ByName[name]; ok {
 			f.SHA256 = sha
@@ -481,7 +506,7 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		InfoHashHex:   strings.ToLower(infoHashHex),
 		InfoHashV2:    infoHashV2,
 		Type:          modelType,
-		Revision:      first("revision"),
+		Revision:      revision,
 		Upstream:      first("upstream"),
 		Formats:       formats,
 		TotalSize:     totalSize,

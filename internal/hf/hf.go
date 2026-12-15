@@ -488,7 +488,7 @@ func FetchHfRepo(id string, opts FetchOptions) (*Import, error) {
 		client = &http.Client{Timeout: time.Duration(timeout) * time.Millisecond}
 	}
 	if tok := Token(opts.Token); tok != "" {
-		client = withBearer(client, tok)
+		client = withBearer(client, tok, endpoint)
 	}
 
 	api := fmt.Sprintf("%s/api/%ss/%s", endpoint, string(opts.Type), encodeID(id))
@@ -548,24 +548,49 @@ func friendly404(err error, t RepoType, id string) error {
 }
 
 // withBearer returns a shallow clone of client whose transport adds an
-// Authorization: Bearer header.
-func withBearer(c *http.Client, token string) *http.Client {
+// Authorization: Bearer header ONLY for the configured endpoint's exact
+// scheme+host (and never across redirects to third-party hosts or plaintext HF).
+func withBearer(c *http.Client, token, endpoint string) *http.Client {
 	base := c.Transport
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	allowedScheme := "https"
+	allowedHost := "huggingface.co"
+	if eu, err := url.Parse(endpoint); err == nil && eu.Hostname() != "" {
+		allowedScheme = strings.ToLower(eu.Scheme)
+		allowedHost = strings.ToLower(eu.Host)
+	}
 	out := *c
-	out.Transport = bearerTransport{base: base, token: token}
+	out.Transport = bearerTransport{
+		base:          base,
+		token:         token,
+		allowedScheme: allowedScheme,
+		allowedHost:   allowedHost,
+	}
 	return &out
 }
 
 type bearerTransport struct {
-	base  http.RoundTripper
-	token string
+	base          http.RoundTripper
+	token         string
+	allowedScheme string
+	allowedHost   string
 }
 
 func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r2 := req.Clone(req.Context())
-	r2.Header.Set("Authorization", "Bearer "+t.token)
+	r2.Header.Del("Authorization")
+	if r2.URL != nil && r2.URL.User == nil {
+		scheme := strings.ToLower(r2.URL.Scheme)
+		host := strings.ToLower(r2.URL.Host)
+		hostname := strings.ToLower(r2.URL.Hostname())
+		isDefaultHF := scheme == "https" && (hostname == "huggingface.co" || hostname == "hf.co")
+		isConfiguredEndpoint := scheme == t.allowedScheme && host == t.allowedHost &&
+			(scheme == "https" || hostname == "127.0.0.1" || hostname == "localhost" || hostname == "::1")
+		if isDefaultHF || isConfiguredEndpoint {
+			r2.Header.Set("Authorization", "Bearer "+t.token)
+		}
+	}
 	return t.base.RoundTrip(r2)
 }

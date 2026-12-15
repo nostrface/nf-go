@@ -62,6 +62,8 @@ func TestAuthHeadersForHostScoping(t *testing.T) {
 	for _, u := range []string{
 		"https://seed.example.com/base/file.bin",
 		"http://127.0.0.1:9999/file.bin",
+		"http://huggingface.co/org/m/resolve/x/file.bin",
+		"https://huggingface.co:1@evil.example/file.bin",
 		"https://HF.CO.evil.example/file.bin",
 	} {
 		if h := authHeadersFor(u, tok); h.Get("Authorization") != "" {
