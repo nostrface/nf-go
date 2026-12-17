@@ -187,3 +187,110 @@ func TestSeedForceMultiFileRebuild(t *testing.T) {
 		t.Fatalf("tried log lacks the multi-1file variant: %v", tried)
 	}
 }
+
+// TestSeedCanonicalV11NameAndOAPPieceBoundaries verifies Canonical Packing v1.1
+// <org>--<repo>@<rev12> name candidates in seed rebuilds, OAP v0.6 §6 exact
+// integer piece-length boundaries, and selectModelEvent OAP Content ID matching.
+func TestSeedCanonicalV11NameAndOAPPieceBoundaries(t *testing.T) {
+	if got := bt.PirateFacePieceLength(524_288_000); got != 262_144 {
+		t.Fatalf("PirateFacePieceLength(524_288_000) = %d, want 262_144", got)
+	}
+	if got := bt.PirateFacePieceLength(524_288_001); got != 524_288 {
+		t.Fatalf("PirateFacePieceLength(524_288_001) = %d, want 524_288", got)
+	}
+	if got := bt.PirateFacePieceLength(57000 * 64 * 1024 * 1024); got != 64*1024*1024 {
+		t.Fatalf("PirateFacePieceLength(57000*64MiB) = %d, want 64MiB", got)
+	}
+	if got := bt.PirateFacePieceLength(57000*64*1024*1024 + 1); got != 128*1024*1024 {
+		t.Fatalf("PirateFacePieceLength(57000*64MiB+1) = %d, want 128MiB", got)
+	}
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s1, d1, abs1 := writeSeedFixture(t, dir, "a.txt", []byte("hello"))
+	s2, d2, abs2 := writeSeedFixture(t, dir, filepath.Join("a", "b"), []byte(strings.Repeat("x", 16385)))
+
+	const rev = "3ef64303abd0e81681d257437fc35d1ab0d49519"
+	padLast := true
+	built, err := bt.CreateHybridTorrent(bt.Options{
+		Name:           "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0",
+		Files:          []bt.FileSource{{Path: "a.txt", FilePath: abs1, Size: s1}, {Path: "a/b", FilePath: abs2, Size: s2}},
+		PieceLength:    bt.PirateFacePieceLength(s1 + s2),
+		PadLastFile:    &padLast,
+		PadStyle:       bt.PadStyleIndexed,
+		ForceMultiFile: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if built.InfoHashV1 != "74315edc8eadb7c1473b4d10134190175f932a36" {
+		t.Fatalf("v1 = %s, want golden Packing v1.1 btih", built.InfoHashV1)
+	}
+
+	_, sk := testNsec(t)
+	total := s1 + s2
+	ev, err := nostr.CreateModelEvent(nostr.ModelPublishInput{
+		Title:         "unsloth/Qwen4-35B-A3B-GGUF",
+		ModelID:       "unsloth/Qwen4-35B-A3B-GGUF",
+		InfoHashHex:   built.InfoHashV1,
+		InfoHashV2Hex: built.InfoHashV2,
+		Revision:      rev,
+		TotalSize:     &total,
+		Categories:    []string{"pirateface"},
+		Files: []nostr.ModelFile{
+			{Name: "a.txt", Size: s1, SHA256: d1},
+			{Name: "a/b", Size: s2, SHA256: d2},
+		},
+	}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := nostr.ParseModelEvent(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default nameCandidates (explicit == "") must find unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0
+	match, tried, err := matchSeedTorrent(dir, p, "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match == nil || match.Name != "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0" {
+		t.Fatalf("expected Canonical Packing v1.1 rebuild match without explicit --name, match=%+v tried=%v", match, tried)
+	}
+
+	// selectModelEvent resolves directly by OAP Content ID
+	const goldenOAP = "oap:tree:sha256:af27def061b9446adbaf37af63fd72649c1fa5d07f0281c66899efd315445f6b"
+	sel, _, err := selectModelEvent([]*nostr.ParsedModelEvent{p}, goldenOAP, "", nil)
+	if err != nil || sel == nil || sel.ModelID != "unsloth/Qwen4-35B-A3B-GGUF" {
+		t.Fatalf("expected selectModelEvent to match by OAP Content ID %s, got %+v (err=%v)", goldenOAP, sel, err)
+	}
+
+	// filterEligibleEvents matches --filter by OAP Content ID and skips truncated compacted events
+	compactedTotal := int64(5_000_000_000)
+	compactedEvRaw, err := nostr.CreateModelEvent(nostr.ModelPublishInput{
+		Title:        "HuggingFaceFW/fineweb-huge",
+		ModelID:      "HuggingFaceFW/fineweb-huge",
+		InfoHashHex:  "1111111111111111111111111111111111111111",
+		TotalSize:    &compactedTotal,
+		OAPContentID: "oap:tree:sha256:" + strings.Repeat("a", 64),
+		Files:        []nostr.ModelFile{{Name: "a.txt", Size: s1, SHA256: d1}},
+	}, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactedParsed, err := nostr.ParseModelEvent(compactedEvRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eligibleAll := filterEligibleEvents([]*nostr.ParsedModelEvent{p, compactedParsed}, "", "", nil)
+	if len(eligibleAll) != 1 || eligibleAll[0].ModelID != "unsloth/Qwen4-35B-A3B-GGUF" {
+		t.Fatalf("expected filterEligibleEvents to skip compacted event, got %+v", eligibleAll)
+	}
+	eligibleOAP := filterEligibleEvents([]*nostr.ParsedModelEvent{p, compactedParsed}, "", goldenOAP, nil)
+	if len(eligibleOAP) != 1 || eligibleOAP[0].OAPContentID != goldenOAP {
+		t.Fatalf("expected filterEligibleEvents to match OAP Content ID %s, got %+v", goldenOAP, eligibleOAP)
+	}
+}

@@ -160,9 +160,11 @@ type ModelPublishInput struct {
 	WebSeeds          []string // BEP-19 web seeds (`["webseed", url]`)
 	FlatWebSeeds      []string // flat web seeds (`["webseed", url, "flat"]`)
 	IPFSCIDs          []string // optional IPFS root directory CIDs (`["ipfs", cid]`)
-	Categories        []string
-	Description       string
-	Seeders           *int64 // reported swarm stats, optional
+	Categories           []string
+	Description          string
+	OAPContentID         string // explicit OAP v0.5 content ID override (e.g. compacted files)
+	SuppressOAPContentID bool   // omit ["i", "oap:..."] even when files carry SHA256
+	Seeders              *int64 // reported swarm stats, optional
 	Leechers          *int64
 	CreatedAt         *int64 // override created_at (seconds) for deterministic tests
 }
@@ -198,6 +200,19 @@ func BuildModelTags(input ModelPublishInput) ([][]string, error) {
 			return nil, fmt.Errorf("buildModelTags: invalid v2 infohash %q", input.InfoHashV2Hex)
 		}
 		tags = append(tags, []string{"i", "btmh:1220" + v2})
+	}
+	if !input.SuppressOAPContentID {
+		oapID := strings.ToLower(strings.TrimSpace(input.OAPContentID))
+		if oapID != "" {
+			if !IsValidOAPContentID(oapID) {
+				return nil, fmt.Errorf("buildModelTags: invalid OAP content ID %q", input.OAPContentID)
+			}
+		} else {
+			oapID = ComputeOAPTreeSHA256(input.Files)
+		}
+		if oapID != "" {
+			tags = append(tags, []string{"i", oapID})
+		}
 	}
 	if input.Type != "" {
 		tags = append(tags, []string{"type", string(input.Type)})
@@ -319,9 +334,10 @@ type ParsedModelEvent struct {
 	Event      *Event
 	Title      string
 	ModelID    string
-	InfoHashHex string
-	InfoHashV2 string // v2 infohash (64 hex) from `["i", "btmh:1220…"]`
-	Type       ModelType
+	InfoHashHex  string
+	InfoHashV2   string // v2 infohash (64 hex) from `["i", "btmh:1220…"]`
+	OAPContentID string // OAP v0.5 content ID (`oap:tree:sha256:<hex>`) from `["i", "oap:..."]` or complete file SHA-256s
+	Type         ModelType
 	Revision   string
 	Upstream   string
 	Formats    []string // de-duplicated, lowercase
@@ -426,27 +442,34 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 	}
 
 	var infoHashV2 string
+	var oapContentID string
 	for _, t := range byTag("i") {
 		v := strings.ToLower(tagAt(t, 1))
-		if strings.HasPrefix(v, "btmh:1220") && hex64Re2.MatchString(v[9:]) {
+		if infoHashV2 == "" && strings.HasPrefix(v, "btmh:1220") && hex64Re2.MatchString(v[9:]) {
 			infoHashV2 = v[9:]
-			break
+		} else if oapContentID == "" && IsValidOAPContentID(v) {
+			oapContentID = v
 		}
 	}
-
 	modelType := ModelTypeModel
 	if first("type") == "dataset" {
 		modelType = ModelTypeDataset
 	}
 
+	var filesTotalSize int64
+	for _, f := range files {
+		filesTotalSize += f.Size
+	}
 	sizeTag := first("size")
+	hasExplicitSize := sizeTag != "" && isDigits(sizeTag)
 	var totalSize int64
-	if sizeTag != "" && isDigits(sizeTag) {
+	if hasExplicitSize {
 		totalSize, _ = strconv.ParseInt(sizeTag, 10, 64)
 	} else {
-		for _, f := range files {
-			totalSize += f.Size
-		}
+		totalSize = filesTotalSize
+	}
+	if oapContentID == "" && (!hasExplicitSize || filesTotalSize == totalSize) {
+		oapContentID = ComputeOAPTreeSHA256FromParsed(files)
 	}
 
 	var webSeedEntries []WebSeed
@@ -505,6 +528,7 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		ModelID:       modelID,
 		InfoHashHex:   strings.ToLower(infoHashHex),
 		InfoHashV2:    infoHashV2,
+		OAPContentID:  oapContentID,
 		Type:          modelType,
 		Revision:      revision,
 		Upstream:      first("upstream"),

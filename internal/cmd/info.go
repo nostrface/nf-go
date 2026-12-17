@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"os"
+	"strings"
 
 	"github.com/nostrface/nf-go/internal/cli"
 	"github.com/nostrface/nf-go/internal/nostr"
@@ -36,6 +37,7 @@ type infoOutput struct {
 	TotalSize      int64            `json:"totalSize"`
 	InfoHash       string           `json:"infoHash"`
 	InfoHashV2     string           `json:"infoHashV2,omitempty"`
+	OAPContentID   string           `json:"oapContentId,omitempty"`
 	Trackers       []string         `json:"trackers,omitempty"`
 	Files          []infoFileOut    `json:"files"`
 	WebSeeds       []string         `json:"webSeeds"`
@@ -54,16 +56,45 @@ type infoOutput struct {
 func runInfo(a *cli.ParsedArgs) (int, error) {
 	modelID := a.Positional[0]
 	relays := resolveRelays(a)
-	events, err := queryModelEvents(relays, map[string]any{
-		"kinds": []int{nostr.ModelEventKind},
-		"#d":    []string{modelID},
-	})
-	if err != nil {
-		return 0, err
+	targetLower := strings.ToLower(strings.TrimSpace(modelID))
+	byOAP := nostr.IsValidOAPContentID(targetLower)
+	var (
+		events []*nostr.ParsedModelEvent
+		err    error
+	)
+	if byOAP {
+		events, err = queryModelEvents(relays, map[string]any{
+			"kinds": []int{nostr.ModelEventKind},
+			"#i":    []string{targetLower},
+		})
+		if err != nil {
+			return 0, err
+		}
+		if len(events) == 0 {
+			events, err = queryModelEvents(relays, map[string]any{
+				"kinds": []int{nostr.ModelEventKind},
+				"limit": 1000,
+			})
+			if err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		events, err = queryModelEvents(relays, map[string]any{
+			"kinds": []int{nostr.ModelEventKind},
+			"#d":    []string{modelID},
+		})
+		if err != nil {
+			return 0, err
+		}
 	}
 	var latest *nostr.ParsedModelEvent
 	for _, p := range events {
-		if p.ModelID != modelID {
+		if byOAP {
+			if !strings.EqualFold(p.OAPContentID, targetLower) {
+				continue
+			}
+		} else if p.ModelID != modelID {
 			continue
 		}
 		if latest == nil || p.Event.CreatedAt > latest.Event.CreatedAt {
@@ -92,6 +123,7 @@ func runInfo(a *cli.ParsedArgs) (int, error) {
 		TotalSize:    latest.TotalSize,
 		InfoHash:     latest.InfoHashHex,
 		InfoHashV2:   latest.InfoHashV2,
+		OAPContentID: latest.OAPContentID,
 		Trackers:     latest.Trackers,
 		WebSeeds:     latest.WebSeeds,
 		IPFSCIDs:     latest.IPFSCIDs,

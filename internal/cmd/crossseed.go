@@ -206,20 +206,28 @@ func filterEligibleEvents(events []*nostr.ParsedModelEvent, typ, filter string, 
 		}
 		if filterLower != "" &&
 			!strings.Contains(strings.ToLower(ev.ModelID), filterLower) &&
-			!strings.Contains(strings.ToLower(ev.Title), filterLower) {
+			!strings.Contains(strings.ToLower(ev.Title), filterLower) &&
+			!strings.Contains(strings.ToLower(ev.InfoHashHex), filterLower) &&
+			!strings.Contains(strings.ToLower(ev.OAPContentID), filterLower) {
 			continue
 		}
 		if len(ev.Files) == 0 {
 			continue
 		}
 		ok := true
+		var inlineFilesTotal int64
 		for _, f := range ev.Files {
 			if f.Size <= 0 || !sha256Re.MatchString(f.SHA256) {
 				ok = false
 				break
 			}
+			inlineFilesTotal += f.Size
 		}
 		if !ok {
+			continue
+		}
+		// Skip compacted >440 KiB archiver events whose inline file list was truncated.
+		if ev.TotalSize > 0 && inlineFilesTotal < ev.TotalSize {
 			continue
 		}
 		key := strings.ToLower(ev.InfoHashHex)

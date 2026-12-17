@@ -71,23 +71,32 @@ func nameCandidates(dir string, p *nostr.ParsedModelEvent, explicit string) []st
 	if i := strings.LastIndex(tail, "/"); i >= 0 {
 		tail = tail[i+1:]
 	}
+	dbl := strings.ReplaceAll(p.ModelID, "/", "--")
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		absDir = dir
 	}
-	raw := []string{
+	var raw []string
+	if rev := strings.TrimSpace(p.Revision); rev != "" {
+		for _, n := range []int{12, 8, 7, len(rev)} {
+			if n <= len(rev) {
+				raw = append(raw, dbl+"@"+rev[:n])
+			}
+		}
+	}
+	raw = append(raw,
 		filepath.Base(absDir),
 		tail,
 		p.Title,
 		strings.ReplaceAll(p.ModelID, "/", "-"),
-		strings.ReplaceAll(p.ModelID, "/", "--"),
+		dbl,
 		strings.ReplaceAll(p.ModelID, "/", "_"),
 		p.ModelID,
-	}
+	)
 	seen := map[string]bool{}
 	out := make([]string, 0, len(raw))
 	for _, s := range raw {
-		if s == "" || seen[s] {
+		if s == "" || strings.Contains(s, "/") || seen[s] {
 			continue
 		}
 		seen[s] = true

@@ -33,6 +33,7 @@ type searchHit struct {
 	TotalSize    int64           `json:"totalSize"`
 	InfoHash     string          `json:"infoHash"`
 	InfoHashV2   string          `json:"infoHashV2,omitempty"`
+	OAPContentID string          `json:"oapContentId,omitempty"`
 	Files        []searchFileOut `json:"files"`
 	WebSeeds     []string        `json:"webSeeds"`
 	IPFSCIDs     []string        `json:"ipfsCids,omitempty"`
@@ -61,7 +62,7 @@ func runSearch(a *cli.ParsedArgs) (int, error) {
 	tokens := strings.Fields(strings.ToLower(query))
 	out := searchOutput{OK: true, Query: query, Results: []searchHit{}}
 	for _, p := range events {
-		haystack := strings.ToLower(p.Title + " " + p.ModelID)
+		haystack := strings.ToLower(p.Title + " " + p.ModelID + " " + p.OAPContentID)
 		match := true
 		for _, t := range tokens {
 			if !strings.Contains(haystack, t) {
@@ -85,6 +86,7 @@ func runSearch(a *cli.ParsedArgs) (int, error) {
 			TotalSize:    p.TotalSize,
 			InfoHash:     p.InfoHashHex,
 			InfoHashV2:   p.InfoHashV2,
+			OAPContentID: p.OAPContentID,
 			WebSeeds:     p.WebSeeds,
 			IPFSCIDs:     p.IPFSCIDs,
 			Pubkey:       p.Event.Pubkey,

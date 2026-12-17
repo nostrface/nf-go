@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nostrface/nf-go/internal/bt"
@@ -36,9 +37,10 @@ type downloadCommon struct {
 	ModelID     string          `json:"modelId"`
 	Type        nostr.ModelType `json:"type"`
 	Revision    string          `json:"revision,omitempty"`
-	InfoHash    string          `json:"infoHash"`
-	InfoHashV2  string          `json:"infoHashV2,omitempty"`
-	Magnet      string          `json:"magnet"`
+	InfoHash     string          `json:"infoHash"`
+	InfoHashV2   string          `json:"infoHashV2,omitempty"`
+	OAPContentID string          `json:"oapContentId,omitempty"`
+	Magnet       string          `json:"magnet"`
 	Slice       string          `json:"slice,omitempty"`
 	TotalSlices int             `json:"totalSlices,omitempty"`
 	SliceFiles  int             `json:"sliceFiles,omitempty"`
@@ -169,13 +171,18 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 		targetFiles = chosenSlice.Files
 	}
 
+	resolvedModelID := modelID
+	if nostr.IsValidOAPContentID(strings.ToLower(strings.TrimSpace(modelID))) {
+		resolvedModelID = selected.ModelID
+	}
 	common := downloadCommon{
-		ModelID:    modelID,
-		Type:       selected.Type,
-		Revision:   selected.Revision,
-		InfoHash:   selected.InfoHashHex,
-		InfoHashV2: selected.InfoHashV2,
-		Magnet:     magnetForEvent(selected),
+		ModelID:      resolvedModelID,
+		Type:         selected.Type,
+		Revision:     selected.Revision,
+		InfoHash:     selected.InfoHashHex,
+		InfoHashV2:   selected.InfoHashV2,
+		OAPContentID: selected.OAPContentID,
+		Magnet:       magnetForEvent(selected),
 	}
 	if chosenSlice != nil {
 		common.Slice = chosenSlice.ID

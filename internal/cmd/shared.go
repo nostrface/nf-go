@@ -174,15 +174,40 @@ func queryModelEvents(relays []string, filter map[string]any) ([]*nostr.ParsedMo
 	return out, nil
 }
 
-// resolveModelEvent queries relays for kind-2003 events of modelID and
-// picks one honouring revision/authors (download.ts resolveModelEvent).
+// resolveModelEvent queries relays for kind-2003 events of modelID (or an
+// OAP v0.5 content ID `oap:tree:...` / `oap:blob:...`) and picks one
+// honouring revision/authors (download.ts resolveModelEvent).
 func resolveModelEvent(relays []string, modelID, revision string, authors []string) (*nostr.ParsedModelEvent, []string, error) {
-	events, err := queryModelEvents(relays, map[string]any{
-		"kinds": []int{nostr.ModelEventKind},
-		"#d":    []string{modelID},
-	})
-	if err != nil {
-		return nil, nil, err
+	targetLower := strings.ToLower(strings.TrimSpace(modelID))
+	var (
+		events []*nostr.ParsedModelEvent
+		err    error
+	)
+	if nostr.IsValidOAPContentID(targetLower) {
+		events, err = queryModelEvents(relays, map[string]any{
+			"kinds": []int{nostr.ModelEventKind},
+			"#i":    []string{targetLower},
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(events) == 0 {
+			events, err = queryModelEvents(relays, map[string]any{
+				"kinds": []int{nostr.ModelEventKind},
+				"limit": 1000,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		events, err = queryModelEvents(relays, map[string]any{
+			"kinds": []int{nostr.ModelEventKind},
+			"#d":    []string{modelID},
+		})
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return selectModelEvent(events, modelID, revision, authors)
 }
@@ -208,11 +233,17 @@ func selectModelEvent(parsed []*nostr.ParsedModelEvent, modelID, revision string
 			authorSet[h] = true
 		}
 	}
+	wantOAP := strings.ToLower(strings.TrimSpace(modelID))
+	byOAP := nostr.IsValidOAPContentID(wantOAP)
 	var candidates []*nostr.ParsedModelEvent
 	revSeen := map[string]bool{}
 	var revisions []string
 	for _, p := range parsed {
-		if p.ModelID != modelID {
+		if byOAP {
+			if !strings.EqualFold(p.OAPContentID, wantOAP) {
+				continue
+			}
+		} else if p.ModelID != modelID {
 			continue
 		}
 		if authorSet != nil && !authorSet[strings.ToLower(p.Event.Pubkey)] {

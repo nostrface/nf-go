@@ -478,18 +478,18 @@ func SuggestPieceLength(totalBytes int64) int {
 	return pl
 }
 
-// PirateFacePieceLength is the PirateFace Canonical Packing Standard v1
-// piece-length ladder: 256 KiB..64 MiB targeting <= 2000 pieces, scaling to
-// 128/256 MiB above 57,000 pieces.
+// PirateFacePieceLength is the Canonical Packing Standard v1.1 / OAP v0.6 §6
+// piece-length ladder using exact integer comparisons: 256 KiB..64 MiB
+// targeting <= 2000 pieces, scaling to 128/256 MiB above 57,000 pieces.
 func PirateFacePieceLength(totalBytes int64) int {
-	exp := 18 // 256 KiB
-	for exp < 26 && float64(totalBytes)/float64(int64(1)<<uint(exp)) > 2000 {
-		exp += 1
+	pl := int64(256 * 1024)
+	for pl < 64*1024*1024 && totalBytes > 2000*pl {
+		pl *= 2
 	}
-	for float64(totalBytes)/float64(int64(1)<<uint(exp)) > 57000 && exp < 28 {
-		exp += 1
+	for pl < 256*1024*1024 && totalBytes > 57000*pl {
+		pl *= 2
 	}
-	return 1 << uint(exp)
+	return int(pl)
 }
 
 func pathList(p string) List {

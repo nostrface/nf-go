@@ -56,7 +56,7 @@ func TestCreateModelEventTagOrder(t *testing.T) {
 	}
 	// exact order per spec §4.2 / nip35.ts buildModelTags
 	wantOrder := []string{
-		"title", "t", "d", "x", "i", "type", "revision", "upstream",
+		"title", "t", "d", "x", "i", "i", "type", "revision", "upstream",
 		"format", "format", "size", "tracker", "license", "architecture",
 		"quantization", "params", "file", "sha256", "webseed", "webseed",
 		"category", "seeders", "leechers",
@@ -76,17 +76,20 @@ func TestCreateModelEventTagOrder(t *testing.T) {
 	if tags[4][1] != "btmh:1220"+strings.Repeat("ab", 32) {
 		t.Errorf("i tag = %q", tags[4][1])
 	}
-	if tags[19][2] != "flat" {
-		t.Errorf("flat webseed tag missing 'flat' marker: %v", tags[19])
+	if !strings.HasPrefix(tags[5][1], "oap:tree:sha256:") {
+		t.Errorf("oap i tag = %q", tags[5][1])
 	}
-	if len(tags[18]) != 2 {
-		t.Errorf("plain webseed tag should have 2 elements: %v", tags[18])
+	if tags[20][2] != "flat" {
+		t.Errorf("flat webseed tag missing 'flat' marker: %v", tags[20])
 	}
-	if tags[16][3] != strings.Repeat("cd", 32) {
-		t.Errorf("file pieces root missing: %v", tags[16])
+	if len(tags[19]) != 2 {
+		t.Errorf("plain webseed tag should have 2 elements: %v", tags[19])
 	}
-	if tags[17][2] != strings.Repeat("de", 32) {
-		t.Errorf("sha256 tag not lowercased: %v", tags[17])
+	if tags[17][3] != strings.Repeat("cd", 32) {
+		t.Errorf("file pieces root missing: %v", tags[17])
+	}
+	if tags[18][2] != strings.Repeat("de", 32) {
+		t.Errorf("sha256 tag not lowercased: %v", tags[18])
 	}
 }
 
