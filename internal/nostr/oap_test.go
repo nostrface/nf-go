@@ -1,7 +1,9 @@
 package nostr
 
 import (
+	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -146,10 +148,25 @@ func TestOAPDualEmissionAndKind2003Synthesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compactedParsed.OAPContentID != golden2LeafOAPID {
+	if compactedParsed.OAPContentID != "" || compactedParsed.ClaimedOAPContentID != golden2LeafOAPID {
 		t.Fatalf("compactedParsed.OAPContentID = %s, want %s", compactedParsed.OAPContentID, golden2LeafOAPID)
 	}
 
+	falseID := "oap:tree:sha256:" + strings.Repeat("1", 64)
+	conflict, err := SignEvent(EventTemplate{Kind: ModelEventKind, CreatedAt: createdAt,
+		Tags: append(legacyTags, []string{"i", falseID})}, pubkeyHex, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseModelEvent(conflict)
+	if err != nil || got.OAPContentID != golden2LeafOAPID || got.ClaimedOAPContentID != falseID {
+		t.Fatal("conflicting claim replaced computed tree", err)
+	}
+	in := sampleInput()
+	in.OAPContentID = falseID
+	if _, err := BuildModelTags(in); err == nil {
+		t.Fatal("accepted conflicting OAP ID")
+	}
 	// Legacy truncated kind:2003 event (declared size > sum of inline files, no explicit oap tag)
 	// leaves OAPContentID unresolved per oap.nostrface@0.1 §2.
 	truncEv, err := SignEvent(EventTemplate{
@@ -179,41 +196,32 @@ func TestOAPDualEmissionAndKind2003Synthesis(t *testing.T) {
 	if OAPManifestEventKind != 3420 || OAPLegacyManifestEventKind != 13420 {
 		t.Fatalf("unexpected OAP manifest kinds: %d / %d", OAPManifestEventKind, OAPLegacyManifestEventKind)
 	}
-	pubID := "oap-pub:blake3:" + strings.Repeat("11", 32)
-	manifestEv, err := CreateOAPManifestEvent(OAPManifestEventInput{
-		ContentID:     golden2LeafOAPID,
-		LogicalItemID: "oap-item:ai:unsloth/Qwen4-35B-A3B-GGUF",
-		PublisherID:   pubID,
-		PayloadJSON:   `{"content_id":"` + golden2LeafOAPID + `","oap_version":"0.5","type":"manifest"}`,
-		Slices:        []string{"s00", "s01"},
-		CreatedAt:     &createdAt,
-	}, sk)
-	if err != nil {
-		t.Fatalf("CreateOAPManifestEvent: %v", err)
-	}
-	if manifestEv.Kind != 3420 || !VerifyEvent(manifestEv) {
-		t.Fatalf("invalid Kind 3420 event: kind=%d", manifestEv.Kind)
-	}
+}
 
-	expiresAt := createdAt + 7*86400
-	locEv, err := CreateOAPLocationEvent(OAPLocationEventInput{
-		ContentID:   golden2LeafOAPID,
-		AnnouncerID: pubID,
-		Endpoints: []OAPLocationEndpoint{
-			{
-				Protocol: "bittorrent",
-				URI:      "magnet:?xt=urn:btih:74315edc8eadb7c1473b4d10134190175f932a36",
-				Priority: 10,
-			},
-		},
-		Slices:      []string{"s00"},
-		AnnouncedAt: &createdAt,
-		ExpiresAt:   &expiresAt,
-	}, sk)
-	if err != nil {
-		t.Fatalf("CreateOAPLocationEvent: %v", err)
-	}
-	if locEv.Kind != OAPLocationEventKind || !VerifyEvent(locEv) {
-		t.Fatalf("invalid Kind 33420 event: kind=%d", locEv.Kind)
+// Cross-language fixture from the NostrFace TypeScript builder and oap-go.
+func TestOAPArchiveRecords(t *testing.T) {
+	for _, tc := range []struct{ base, manifest, location string }{
+		{"", "d21e9ea6a69cdabdfda2942b8533c3a93dd9fd0876f9a978622e116eabacd5e1", "3477b01c02c0ae961bb29473ba53dde958f461eb6bc6cbec3fe81098e136bc80"},
+		{"https://example.org/trees", "03eaa8a57704721a254b011e23b1019c9a5167373483b2f067d7f1eec4bd6f73", "415f2cc49b403743d0a0cd57aa049e305acd70d2c2f6064429473f624af0c427"},
+	} {
+		records, err := CreateOAPArchiveEvents(OAPArchive{
+			Files: golden2LeafFiles()[:1], CreatedAt: 1735689600, Title: "Test", LogicalItemID: "oap-item:ai:test/foo",
+			TreeBaseURL: tc.base, Magnet: "magnet:?xt=urn:btih:" + strings.Repeat("a", 40)}, bytes.Repeat([]byte{1}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range []*Event{records.Keyset, records.Manifest, records.Location} {
+			var body record
+			if !VerifyEvent(ev) || json.Unmarshal([]byte(ev.Content), &body) != nil || body["signatures"] == nil {
+				t.Fatal("invalid record")
+			}
+		}
+		if !strings.Contains(records.Manifest.Content, "oap-manifest:blake3:"+tc.manifest) ||
+			!strings.Contains(records.Location.Content, "oap-loc:blake3:"+tc.location) {
+			t.Fatal("unexpected native ID")
+		}
+		if tc.base != "" && (!strings.Contains(records.Manifest.Content, records.TreeURL) || !strings.Contains(records.TreeJSON, "oap-treeobj:blake3:66c776142eca1e50a40dbac9e05a484b59dbc7d5929a4128222bfab88e1c41a2")) {
+			t.Fatal("missing detached tree")
+		}
 	}
 }

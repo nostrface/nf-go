@@ -38,7 +38,7 @@ func VerifyAgainstEvent(files []File, dir string) []Result {
 			continue
 		}
 		status := StatusTampered
-		if strings.EqualFold(actual, strings.ToLower(f.Sha256)) {
+		if st.Size() == f.Size && strings.EqualFold(actual, f.Sha256) {
 			status = StatusVerified
 		}
 		out = append(out, Result{

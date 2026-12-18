@@ -139,7 +139,11 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 			pullRevision = ev.Revision
 		}
 		var buf strings.Builder
-		rc, derr := runDownloadCore(ev.ModelID, modelDir, relays, pullRevision, authors, !noP2p, trackers, false, &buf)
+		pullTarget := ev.ModelID
+		if id := strings.ToLower(strings.TrimSpace(target)); nostr.IsValidOAPContentID(id) {
+			pullTarget = id
+		}
+		rc, derr := runDownloadCore(pullTarget, modelDir, relays, pullRevision, authors, !noP2p, trackers, false, &buf)
 		if derr != nil {
 			return 0, derr
 		}

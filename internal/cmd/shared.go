@@ -174,6 +174,20 @@ func queryModelEvents(relays []string, filter map[string]any) ([]*nostr.ParsedMo
 	return out, nil
 }
 
+// A tag-only claim must not suppress discovery of valid legacy events.
+func queryOAPEvents(relays []string, target string) ([]*nostr.ParsedModelEvent, error) {
+	direct, err := queryModelEvents(relays, map[string]any{"kinds": []int{nostr.ModelEventKind}, "#i": []string{target}})
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range direct {
+		if e.OAPContentID == target {
+			return direct, nil
+		}
+	}
+	return queryModelEvents(relays, map[string]any{"kinds": []int{nostr.ModelEventKind}, "limit": 1000})
+}
+
 // resolveModelEvent queries relays for kind-2003 events of modelID (or an
 // OAP v0.5 content ID `oap:tree:...` / `oap:blob:...`) and picks one
 // honouring revision/authors (download.ts resolveModelEvent).
@@ -184,21 +198,9 @@ func resolveModelEvent(relays []string, modelID, revision string, authors []stri
 		err    error
 	)
 	if nostr.IsValidOAPContentID(targetLower) {
-		events, err = queryModelEvents(relays, map[string]any{
-			"kinds": []int{nostr.ModelEventKind},
-			"#i":    []string{targetLower},
-		})
+		events, err = queryOAPEvents(relays, targetLower)
 		if err != nil {
 			return nil, nil, err
-		}
-		if len(events) == 0 {
-			events, err = queryModelEvents(relays, map[string]any{
-				"kinds": []int{nostr.ModelEventKind},
-				"limit": 1000,
-			})
-			if err != nil {
-				return nil, nil, err
-			}
 		}
 	} else {
 		events, err = queryModelEvents(relays, map[string]any{

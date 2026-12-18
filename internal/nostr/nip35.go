@@ -121,6 +121,8 @@ const (
 	ModelTypeDataset ModelType = "dataset"
 )
 
+var compactedTree = regexp.MustCompile("(?i)\\b[0-9]+\\s+total\\s+files;\\s+[0-9]+\\s+inline\\s+entries\\b")
+
 var modelTypes = map[ModelType]bool{ModelTypeModel: true, ModelTypeDataset: true}
 
 // ModelFile describes one file in the published payload.
@@ -150,23 +152,23 @@ type ModelPublishInput struct {
 	// Formats are file formats (see detectFormats in the TS source).
 	Formats []string
 	// TotalSize is the total payload bytes (nil ⇒ omitted).
-	TotalSize *int64
-	Trackers  []string
-	License  string
-	Architecture string
-	Quantization      string
-	Params            string
-	Files             []ModelFile
-	WebSeeds          []string // BEP-19 web seeds (`["webseed", url]`)
-	FlatWebSeeds      []string // flat web seeds (`["webseed", url, "flat"]`)
-	IPFSCIDs          []string // optional IPFS root directory CIDs (`["ipfs", cid]`)
+	TotalSize            *int64
+	Trackers             []string
+	License              string
+	Architecture         string
+	Quantization         string
+	Params               string
+	Files                []ModelFile
+	WebSeeds             []string // BEP-19 web seeds (`["webseed", url]`)
+	FlatWebSeeds         []string // flat web seeds (`["webseed", url, "flat"]`)
+	IPFSCIDs             []string // optional IPFS root directory CIDs (`["ipfs", cid]`)
 	Categories           []string
 	Description          string
 	OAPContentID         string // explicit OAP v0.5 content ID override (e.g. compacted files)
 	SuppressOAPContentID bool   // omit ["i", "oap:..."] even when files carry SHA256
 	Seeders              *int64 // reported swarm stats, optional
-	Leechers          *int64
-	CreatedAt         *int64 // override created_at (seconds) for deterministic tests
+	Leechers             *int64
+	CreatedAt            *int64 // override created_at (seconds) for deterministic tests
 }
 
 const MaxFutureSkewSec = 600
@@ -202,13 +204,24 @@ func BuildModelTags(input ModelPublishInput) ([][]string, error) {
 		tags = append(tags, []string{"i", "btmh:1220" + v2})
 	}
 	if !input.SuppressOAPContentID {
+		var size int64
+		for _, f := range input.Files {
+			if f.Size < 0 || f.Size > (1<<53-1)-size {
+				return nil, errors.New("invalid file tree size")
+			}
+			size += f.Size
+		}
+		var computed string
+		if (input.TotalSize == nil || *input.TotalSize == size) && !compactedTree.MatchString(input.Description) {
+			computed = ComputeOAPTreeSHA256(input.Files)
+		}
 		oapID := strings.ToLower(strings.TrimSpace(input.OAPContentID))
 		if oapID != "" {
-			if !IsValidOAPContentID(oapID) {
+			if !IsValidOAPContentID(oapID) || (computed != "" && oapID != computed) {
 				return nil, fmt.Errorf("buildModelTags: invalid OAP content ID %q", input.OAPContentID)
 			}
 		} else {
-			oapID = ComputeOAPTreeSHA256(input.Files)
+			oapID = computed
 		}
 		if oapID != "" {
 			tags = append(tags, []string{"i", oapID})
@@ -331,28 +344,29 @@ type WebSeed struct {
 
 // ParsedModelEvent is the structured view of a verified kind-2003 event.
 type ParsedModelEvent struct {
-	Event      *Event
-	Title      string
-	ModelID    string
-	InfoHashHex  string
-	InfoHashV2   string // v2 infohash (64 hex) from `["i", "btmh:1220…"]`
-	OAPContentID string // OAP v0.5 content ID (`oap:tree:sha256:<hex>`) from `["i", "oap:..."]` or complete file SHA-256s
-	Type         ModelType
-	Revision   string
-	Upstream   string
-	Formats    []string // de-duplicated, lowercase
-	TotalSize  int64    // `size` tag when valid, else the sum of file sizes
-	Trackers   []string
-	License    string
-	Architecture string
-	Quantization  string
-	Params        string
-	Files         []ParsedModelFile
-	WebSeeds      []string // every web seed URL (flat and BEP-19), in tag order
-	WebSeedEntries []WebSeed
-	IPFSCIDs      []string // optional IPFS root directory CIDs from `["ipfs", "<cid>"]` tags
-	Categories    []string
-	Description   string
+	Event               *Event
+	Title               string
+	ModelID             string
+	InfoHashHex         string
+	InfoHashV2          string // v2 infohash (64 hex) from `["i", "btmh:1220…"]`
+	ClaimedOAPContentID string // Unconfirmed publisher tag, never used for lookups.
+	OAPContentID        string // OAP v0.5 content ID (`oap:tree:sha256:<hex>`) derived from complete file metadata
+	Type                ModelType
+	Revision            string
+	Upstream            string
+	Formats             []string // de-duplicated, lowercase
+	TotalSize           int64    // `size` tag when valid, else the sum of file sizes
+	Trackers            []string
+	License             string
+	Architecture        string
+	Quantization        string
+	Params              string
+	Files               []ParsedModelFile
+	WebSeeds            []string // every web seed URL (flat and BEP-19), in tag order
+	WebSeedEntries      []WebSeed
+	IPFSCIDs            []string // optional IPFS root directory CIDs from `["ipfs", "<cid>"]` tags
+	Categories          []string
+	Description         string
 }
 
 // ErrInvalidModelEvent is returned by ParseModelEvent for wrong kind, bad
@@ -458,20 +472,32 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 
 	var filesTotalSize int64
 	for _, f := range files {
+		if f.Size > (1<<53-1)-filesTotalSize {
+			return nil, ErrInvalidModelEvent
+		}
 		filesTotalSize += f.Size
 	}
 	sizeTag := first("size")
 	hasExplicitSize := sizeTag != "" && isDigits(sizeTag)
 	var totalSize int64
 	if hasExplicitSize {
-		totalSize, _ = strconv.ParseInt(sizeTag, 10, 64)
+		var err error
+		totalSize, err = strconv.ParseInt(sizeTag, 10, 54)
+		if err != nil {
+			return nil, ErrInvalidModelEvent
+		}
 	} else {
 		totalSize = filesTotalSize
 	}
-	if oapContentID == "" && (!hasExplicitSize || filesTotalSize == totalSize) {
+	claimed := oapContentID
+	oapContentID = ""
+	if filesTotalSize == totalSize && !compactedTree.MatchString(ev.Content) {
 		oapContentID = ComputeOAPTreeSHA256FromParsed(files)
 	}
 
+	if claimed == oapContentID {
+		claimed = ""
+	}
 	var webSeedEntries []WebSeed
 	for _, t := range byTag("webseed") {
 		url := tagAt(t, 1)
@@ -523,28 +549,29 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 	}
 
 	out := &ParsedModelEvent{
-		Event:         ev,
-		Title:         title,
-		ModelID:       modelID,
-		InfoHashHex:   strings.ToLower(infoHashHex),
-		InfoHashV2:    infoHashV2,
-		OAPContentID:  oapContentID,
-		Type:          modelType,
-		Revision:      revision,
-		Upstream:      first("upstream"),
-		Formats:       formats,
-		TotalSize:     totalSize,
-		Trackers:      trackers,
-		License:       first("license"),
-		Architecture:  first("architecture"),
-		Quantization:  first("quantization"),
-		Params:        first("params"),
-		Files:         files,
-		WebSeeds:      webSeeds,
-		WebSeedEntries: webSeedEntries,
-		IPFSCIDs:      ipfsCIDs,
-		Categories:    categories,
-		Description:   ev.Content,
+		Event:               ev,
+		Title:               title,
+		ModelID:             modelID,
+		InfoHashHex:         strings.ToLower(infoHashHex),
+		InfoHashV2:          infoHashV2,
+		OAPContentID:        oapContentID,
+		ClaimedOAPContentID: claimed,
+		Type:                modelType,
+		Revision:            revision,
+		Upstream:            first("upstream"),
+		Formats:             formats,
+		TotalSize:           totalSize,
+		Trackers:            trackers,
+		License:             first("license"),
+		Architecture:        first("architecture"),
+		Quantization:        first("quantization"),
+		Params:              first("params"),
+		Files:               files,
+		WebSeeds:            webSeeds,
+		WebSeedEntries:      webSeedEntries,
+		IPFSCIDs:            ipfsCIDs,
+		Categories:          categories,
+		Description:         ev.Content,
 	}
 	return out, nil
 }

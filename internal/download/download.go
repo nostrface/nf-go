@@ -958,7 +958,7 @@ func DownloadModelFiles(ctx context.Context, files []File, webSeeds []WebSeed, d
 				lastErr = err.Error()
 				continue
 			}
-			if status == StatusVerified {
+			if status == StatusVerified && size == f.Size {
 				// download.ts:197-217 — downloadModelFiles sets no `source` field;
 				// the caller (runDownload) adds source:"http" only to verified
 				// results (download.ts:544).

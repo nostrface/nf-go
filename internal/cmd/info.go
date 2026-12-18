@@ -63,21 +63,9 @@ func runInfo(a *cli.ParsedArgs) (int, error) {
 		err    error
 	)
 	if byOAP {
-		events, err = queryModelEvents(relays, map[string]any{
-			"kinds": []int{nostr.ModelEventKind},
-			"#i":    []string{targetLower},
-		})
+		events, err = queryOAPEvents(relays, targetLower)
 		if err != nil {
 			return 0, err
-		}
-		if len(events) == 0 {
-			events, err = queryModelEvents(relays, map[string]any{
-				"kinds": []int{nostr.ModelEventKind},
-				"limit": 1000,
-			})
-			if err != nil {
-				return 0, err
-			}
 		}
 	} else {
 		events, err = queryModelEvents(relays, map[string]any{

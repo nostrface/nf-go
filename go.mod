@@ -3,6 +3,7 @@ module github.com/nostrface/nf-go
 go 1.23.0
 
 require (
+	lukechampine.com/blake3 v1.1.6
 	github.com/anacrolix/log v0.15.3-0.20240627045001-cd912c641d83
 	github.com/anacrolix/torrent v1.58.1
 	github.com/btcsuite/btcd/btcec/v2 v2.3.4
@@ -85,7 +86,6 @@ require (
 	golang.org/x/sync v0.12.0 // indirect
 	golang.org/x/sys v0.31.0 // indirect
 	golang.org/x/text v0.23.0 // indirect
-	lukechampine.com/blake3 v1.1.6 // indirect
 	modernc.org/libc v1.22.3 // indirect
 	modernc.org/mathutil v1.5.0 // indirect
 	modernc.org/memory v1.5.0 // indirect
