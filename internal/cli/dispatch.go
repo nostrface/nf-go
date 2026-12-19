@@ -4,13 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
 // USAGE is the verbatim usage text from apps/cli/src/cli.ts.
 var USAGE = strings.Join([]string{
 	"usage (NostrFace CLI — https://nostrface.co):",
-	"  nf pull|download <org/name> [--dir ./org/name] [--slice s00] [--revision sha] [--author npub]... [--relay ws://a | --relays a,b]",
+	"  nf pull|download <org/name> [--dir ./org/name] [--slice s00] [--rev|--revision sha] [--hf-mirrors url1,url2] [--nostr-proxy socks5h://...] [--author npub]... [--relay ws://a | --relays a,b]",
 	"       [--no-p2p] [--no-dht] [--tracker url]... [--peer-timeout 15s] [--upload-limit 10M] [--download-limit 50M] [--bt-port 51413] [--max-conns 55] [--seed [--seed-ratio N] [--seed-time 1h]]",
 	"  nf run <org/name|infohash> [--dir ./models] [--runtime auto|llama-server|llama-cli|mlx-lm|vllm|ollama] [--file quant.gguf] [--port 8080] [--chat] [--dry-run] [-- <runtime args>]",
 	"  nf seed <dir> --id <org/name> [--torrent f.torrent] [--name N] [--piece-length N] [--upload-limit 10M] [--bt-port 51413] [--max-conns 55] [--seed-ratio N] [--seed-time 1h]",
@@ -20,6 +21,8 @@ var USAGE = strings.Join([]string{
 	"  nf publish <dir> --id org/name [--type model|dataset] [meta flags] [--ipfs <cid>]... [--tracker url]... [--no-default-trackers] [--relays ws://...] [--nsec nsec1...]",
 	"  nf search <query> [--relay ws://a | --relays a,b]",
 	"  nf info <org/model> [--relay ws://a | --relays a,b]",
+	"  nf revisions <org/model> [--author npub]... [--relay ws://a | --relays a,b]",
+	"  nf doctor [--bt-port 51413] [--tracker url]... [--relay ws://a | --relays a,b]",
 	"  nf verify --event-file ev.json --dir ./downloads",
 	"  nf scrape <org/name> | --all [--tracker url]... [--no-default-trackers] [--timeout 8s] [--publish --nsec nsec1...]",
 	"  nf hf-import <org/name> [--dataset] [--revision rev] [--out dir]",
@@ -56,6 +59,9 @@ func Main(argv []string, stdout, stderr io.Writer) (int, error) {
 	}
 	cmd, rest := argv[0], argv[1:]
 	args := parseArgsWith(rest, defaultBooleanFlags)
+	if np := Flag(args, "nostr-proxy"); np != "" {
+		_ = os.Setenv("NF_NOSTR_PROXY", np)
+	}
 	code, err := dispatch(cmd, args, stdout, stderr)
 	if err != nil {
 		return 0, err
@@ -71,7 +77,7 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		cmd = "version"
 	}
 	switch cmd {
-	case "version", "upgrade", "update":
+	case "version", "upgrade", "update", "doctor":
 		// no required positional arguments
 	case "publish":
 		if err := validatePublish(args); err != nil {
@@ -81,7 +87,7 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		if len(args.Positional) == 0 {
 			return 0, errors.New(USAGE)
 		}
-	case "info":
+	case "info", "revisions":
 		if len(args.Positional) == 0 {
 			return 0, errors.New(USAGE)
 		}

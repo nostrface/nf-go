@@ -32,26 +32,41 @@ func getenvAny(keys ...string) string {
 	return ""
 }
 
-// ProxyURLFor resolves the proxy URL for target using HTTP_PROXY, HTTPS_PROXY,
-// NO_PROXY, and ALL_PROXY / all_proxy. Loopback hosts and NO_PROXY matches
-// return (nil, nil).
+// ProxyURLFor resolves the proxy URL for target using NF_NOSTR_PROXY (for
+// ws/wss Nostr relay connections only, enabling split-proxy routing while
+// keeping HTTPS WebSeeds direct), HTTP_PROXY, HTTPS_PROXY, NO_PROXY, and
+// ALL_PROXY / all_proxy. Loopback hosts and NO_PROXY matches return (nil, nil).
 func ProxyURLFor(target *url.URL) (*url.URL, error) {
 	if target == nil {
 		return nil, nil
 	}
 	// Map ws/wss onto http/https so httpproxy.Config applies the expected rules.
 	lookup := *target
-	switch strings.ToLower(lookup.Scheme) {
+	origScheme := strings.ToLower(lookup.Scheme)
+	isWS := origScheme == "ws" || origScheme == "wss"
+	switch origScheme {
 	case "ws":
 		lookup.Scheme = "http"
 	case "wss":
 		lookup.Scheme = "https"
 	}
 
+	noProxy := getenvAny("NO_PROXY", "no_proxy")
+	if isWS {
+		if nostrProxy := getenvAny("NF_NOSTR_PROXY", "nf_nostr_proxy"); nostrProxy != "" {
+			cfg := &httpproxy.Config{
+				HTTPProxy:  nostrProxy,
+				HTTPSProxy: nostrProxy,
+				NoProxy:    noProxy,
+				CGI:        os.Getenv("REQUEST_METHOD") != "",
+			}
+			return cfg.ProxyFunc()(&lookup)
+		}
+	}
+
 	httpProxy := getenvAny("HTTP_PROXY", "http_proxy")
 	httpsProxy := getenvAny("HTTPS_PROXY", "https_proxy")
 	allProxy := getenvAny("ALL_PROXY", "all_proxy")
-	noProxy := getenvAny("NO_PROXY", "no_proxy")
 
 	if httpProxy == "" {
 		httpProxy = allProxy

@@ -74,3 +74,20 @@ func TestProxyURLForWebSocketAndNoProxy(t *testing.T) {
 		t.Fatalf("NO_PROXY relay2 = (%v, %v), want (nil, nil)", got2, err)
 	}
 }
+
+func TestSplitNostrProxyLeavesHTTPSDirect(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("NF_NOSTR_PROXY", "socks5h://127.0.0.1:9050")
+
+	wsURL, _ := url.Parse("wss://relay.nostrface.co")
+	gotWS, err := ProxyURLFor(wsURL)
+	if err != nil || gotWS == nil || gotWS.String() != "socks5h://127.0.0.1:9050" {
+		t.Fatalf("wss relay with NF_NOSTR_PROXY = (%v, %v), want socks5h://127.0.0.1:9050", gotWS, err)
+	}
+
+	httpReq, _ := http.NewRequest("GET", "https://huggingface.co/model.bin", nil)
+	gotHTTP, err := ProxyFromEnvironment(httpReq)
+	if err != nil || gotHTTP != nil {
+		t.Fatalf("https with only NF_NOSTR_PROXY = (%v, %v), want (nil, nil)", gotHTTP, err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,78 @@ type downloadRunOpts struct {
 	Slice            string
 	SliceTargetBytes int64
 	IPFSGateways     []string
+	HFMirrors        []string
+}
+
+func resolveHFMirrors(a *cli.ParsedArgs) []string {
+	var raw []string
+	if a != nil {
+		raw = append(raw, cli.FlagAll(a, "hf-mirrors")...)
+		raw = append(raw, cli.FlagAll(a, "hf-mirror")...)
+	}
+	if env := strings.TrimSpace(os.Getenv("NF_HF_MIRRORS")); env != "" {
+		raw = append(raw, env)
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			m := strings.TrimRight(strings.TrimSpace(part), "/")
+			if m == "" {
+				continue
+			}
+			u, err := url.Parse(m)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				continue
+			}
+			if !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// expandHFMirrorSeeds prepends Hugging Face mirror equivalents for any
+// huggingface.co WebSeed while preserving original seeds as fallback.
+// Every downloaded file is still SHA-256 verified against the signed event.
+func expandHFMirrorSeeds(seeds []nostr.WebSeed, mirrors []string) []nostr.WebSeed {
+	if len(mirrors) == 0 || len(seeds) == 0 {
+		return seeds
+	}
+	seen := map[string]bool{}
+	out := make([]nostr.WebSeed, 0, len(seeds)*(len(mirrors)+1))
+	for _, s := range seeds {
+		u, err := url.Parse(s.URL)
+		if err != nil || !strings.EqualFold(u.Hostname(), "huggingface.co") {
+			continue
+		}
+		for _, m := range mirrors {
+			mu, merr := url.Parse(m)
+			if merr != nil || mu.Host == "" {
+				continue
+			}
+			copyU := *u
+			copyU.Scheme = mu.Scheme
+			copyU.Host = mu.Host
+			if mu.Path != "" && mu.Path != "/" {
+				copyU.Path = strings.TrimRight(mu.Path, "/") + copyU.Path
+			}
+			rewritten := copyU.String()
+			if !seen[rewritten] {
+				seen[rewritten] = true
+				out = append(out, nostr.WebSeed{URL: rewritten, Flat: s.Flat})
+			}
+		}
+	}
+	for _, s := range seeds {
+		if !seen[s.URL] {
+			seen[s.URL] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func runPull(a *cli.ParsedArgs) (int, error) {
@@ -103,9 +176,13 @@ func runPull(a *cli.ParsedArgs) (int, error) {
 			stallTimeout = time.Duration(ms) * time.Millisecond
 		}
 	}
+	rev := cli.Flag(a, "revision")
+	if rev == "" {
+		rev = cli.Flag(a, "rev")
+	}
 	seed := cli.HasFlag(a, "seed") || cli.Flag(a, "seed-ratio") != "" || cli.Flag(a, "seed-time") != ""
 	return runDownloadCoreWithOpts(modelID, dir, resolveRelays(a),
-		cli.Flag(a, "revision"), trustedAuthors(a),
+		rev, trustedAuthors(a),
 		!cli.HasFlag(a, "no-p2p"), cli.FlagAll(a, "tracker"),
 		seed, downloadRunOpts{
 			EngineOpts:      engOpts,
@@ -114,6 +191,7 @@ func runPull(a *cli.ParsedArgs) (int, error) {
 			SeedRatio:       seedRatio,
 			SeedTime:        seedTime,
 			Slice:           cli.Flag(a, "slice"),
+			HFMirrors:       resolveHFMirrors(a),
 		}, os.Stdout)
 }
 
@@ -201,8 +279,8 @@ func runDownloadCoreWithOpts(modelID, dir string, relays []string, revision stri
 
 	var warnings []string
 	v1 := v1InfoHash(selected.InfoHashHex)
-	httpSeeds := make([]nostr.WebSeed, 0, len(selected.WebSeedEntries)+len(selected.IPFSCIDs)*len(nostr.DefaultIPFSGateways))
-	httpSeeds = append(httpSeeds, selected.WebSeedEntries...)
+	httpSeeds := make([]nostr.WebSeed, 0, len(selected.WebSeedEntries)*(len(opts.HFMirrors)+1)+len(selected.IPFSCIDs)*len(nostr.DefaultIPFSGateways))
+	httpSeeds = append(httpSeeds, expandHFMirrorSeeds(selected.WebSeedEntries, opts.HFMirrors)...)
 	for _, cid := range selected.IPFSCIDs {
 		for _, u := range nostr.IPFSGatewayURLs(cid, "", opts.IPFSGateways) {
 			httpSeeds = append(httpSeeds, nostr.WebSeed{URL: u, Flat: true})
