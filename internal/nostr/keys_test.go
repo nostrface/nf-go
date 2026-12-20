@@ -92,7 +92,9 @@ func TestSecretKeyBech32AndHex(t *testing.T) {
 }
 
 func TestSecretKeyRejectsGarbage(t *testing.T) {
+	zeroNsec, _ := EncodeSecretKey(make([]byte, 32))
 	for _, in := range []string{"", "nsec1xxxxx", "not-a-key", "abcd1234",
+		strings.Repeat("00", 32), strings.Repeat("ff", 32), zeroNsec,
 		"nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvfs6zy"} {
 		if _, err := DecodeSecretKey(in); err == nil {
 			t.Errorf("DecodeSecretKey(%q) unexpectedly succeeded", in)

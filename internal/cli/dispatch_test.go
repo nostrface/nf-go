@@ -171,7 +171,7 @@ func TestEnvRelayPrecedence(t *testing.T) {
 	}
 	withEnv(t, map[string]string{})
 	got = envRelays()
-	if len(got) != 2 || got[0] != "wss://relay.nostrface.co" || got[1] != "wss://relay2.nostrface.co" {
+	if len(got) != 3 || got[0] != "wss://relay.nostrface.co" || got[1] != "wss://relay2.nostrface.co" || got[2] != "wss://relay3.nostrface.co" {
 		t.Fatalf("defaults: %v", got)
 	}
 }

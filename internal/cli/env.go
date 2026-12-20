@@ -13,6 +13,7 @@ var lookupEnv = os.LookupEnv
 var DefaultCLIRelays = []string{
 	"wss://relay.nostrface.co",
 	"wss://relay2.nostrface.co",
+	"wss://relay3.nostrface.co",
 }
 
 // envNsec returns NF_NSEC ?? OW_NSEC (cli.ts envNsec).

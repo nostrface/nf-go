@@ -26,26 +26,35 @@ func hexToBytes(input string) ([]byte, error) {
 }
 
 // DecodeSecretKey accepts `nsec1...` bech32 or raw 64-char hex and returns
-// the 32-byte secret key.
+// the validated 32-byte secp256k1 secret key (`1 <= k < n`).
 func DecodeSecretKey(input string) ([]byte, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
 		return nil, errors.New("decodeSecretKey: expected nsec1... or 64-char hex secret key")
 	}
+	var data []byte
 	if strings.HasPrefix(trimmed, "nsec1") {
-		hrp, data, err := Bech32Decode(trimmed)
+		hrp, raw, err := Bech32Decode(trimmed)
 		if err != nil {
 			return nil, err
 		}
-		if hrp != hrpNsec || len(data) != 32 {
+		if hrp != hrpNsec || len(raw) != 32 {
 			return nil, errors.New("decodeSecretKey: not an nsec value")
 		}
-		return data, nil
+		data = raw
+	} else if hex64Re.MatchString(trimmed) {
+		var err error
+		data, err = hexToBytes(strings.ToLower(trimmed))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		return nil, errors.New("decodeSecretKey: expected nsec1... or 64-char hex secret key")
 	}
-	if hex64Re.MatchString(trimmed) {
-		return hexToBytes(strings.ToLower(trimmed))
+	if _, err := PublicKey(data); err != nil {
+		return nil, errors.New("decodeSecretKey: secret key is out of secp256k1 scalar range")
 	}
-	return nil, errors.New("decodeSecretKey: expected nsec1... or 64-char hex secret key")
+	return data, nil
 }
 
 // EncodeSecretKey returns the `nsec1...` bech32 encoding of a 32-byte key.

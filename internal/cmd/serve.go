@@ -16,15 +16,29 @@ import (
 func init() {
 	cli.Hooks["serve"] = runServe
 	cli.Hooks["hf-proxy"] = runServe
+	cli.Hooks["ui"] = runUI
+}
+
+func runUI(a *cli.ParsedArgs) (int, error) {
+	return runServeWithMode(a, true, !cli.HasFlag(a, "no-open"))
 }
 
 // runServe implements `nf serve` / `nf hf-proxy`: local Hugging Face
 // HF_ENDPOINT proxy backed by signed Nostr kind-2003 events, BitTorrent P2P,
-// WebSeeds, and IPFS gateways.
+// WebSeeds, and IPFS gateways (plus optional `--ui`).
 func runServe(a *cli.ParsedArgs) (int, error) {
-	relays := resolveRelays(a)
-	if len(relays) == 0 {
-		return 0, errors.New("serve: --relay ws://a or --relays a,b is required")
+	return runServeWithMode(a, cli.HasFlag(a, "ui"), false)
+}
+
+func runServeWithMode(a *cli.ParsedArgs, uiEnabled, openBrowser bool) (int, error) {
+	var relays []string
+	if uiEnabled {
+		relays = resolveUIRelays(a)
+	} else {
+		relays = resolveRelays(a)
+		if len(relays) == 0 {
+			return 0, errors.New("serve: --relay ws://a or --relays a,b is required")
+		}
 	}
 	host := cli.Flag(a, "host")
 	if host == "" {
@@ -34,6 +48,9 @@ func runServe(a *cli.ParsedArgs) (int, error) {
 	if ps := cli.Flag(a, "port"); ps != "" {
 		p, err := strconv.Atoi(ps)
 		if err != nil || p < 0 || p > 65535 {
+			if uiEnabled {
+				return 0, errors.New("ui: --port must be an integer 0-65535")
+			}
 			return 0, errors.New("serve: --port must be an integer 0-65535")
 		}
 		port = p
@@ -71,10 +88,14 @@ func runServe(a *cli.ParsedArgs) (int, error) {
 		EngineOptions:    engOpts,
 		Log:              os.Stderr,
 	}
-	return serveHFProxy(opts, torznabSignals())
+	return serveHFProxyWithUI(opts, uiEnabled, openBrowser, torznabSignals())
 }
 
 func serveHFProxy(opts hfproxy.Options, sig <-chan os.Signal) (int, error) {
+	return serveHFProxyWithUI(opts, false, false, sig)
+}
+
+func serveHFProxyWithUI(opts hfproxy.Options, uiEnabled, openBrowser bool, sig <-chan os.Signal) (int, error) {
 	srv, err := hfproxy.NewServer(opts)
 	if err != nil {
 		return 0, err
@@ -91,18 +112,42 @@ func serveHFProxy(opts hfproxy.Options, sig <-chan os.Signal) (int, error) {
 	}
 	endpoint := "http://" + net.JoinHostPort(opts.Host, strconv.Itoa(actualPort))
 
-	if err := writeJSON(os.Stdout, map[string]any{
+	var ui *uiState
+	if uiEnabled {
+		ui, err = newUIState(endpoint, srv, "")
+		if err != nil {
+			_ = ln.Close()
+			return 0, err
+		}
+		defer ui.Close()
+		srv.SetUIHandler(ui)
+		ui.resumePersistedServices()
+	}
+
+	serviceName := "hf-proxy"
+	if uiEnabled {
+		serviceName = "nf-ui"
+	}
+	banner := map[string]any{
 		"ok":               true,
-		"service":          "hf-proxy",
+		"service":          serviceName,
 		"endpoint":         endpoint,
 		"cacheDir":         srv.CacheDir(),
 		"p2p":              opts.P2P,
 		"upstreamFallback": opts.UpstreamFallback,
-		"relays":           opts.Relays,
+		"relays":           srv.Relays(),
 		"usage":            "export HF_ENDPOINT=" + endpoint,
-	}); err != nil {
+	}
+	if uiEnabled {
+		banner["uiUrl"] = endpoint + "/ui"
+	}
+	if err := writeJSON(os.Stdout, banner); err != nil {
 		_ = ln.Close()
 		return 0, err
+	}
+
+	if uiEnabled && openBrowser {
+		openBrowserURL(endpoint + "/ui")
 	}
 
 	httpSrv := &http.Server{Handler: srv}

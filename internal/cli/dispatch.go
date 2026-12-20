@@ -32,7 +32,8 @@ var USAGE = strings.Join([]string{
 	"  nf seed-status <modelId> [--slice s00]... [--seeding | --no-seeding] [--relay ws://a | --relays a,b]",
 	"  nf report <modelId> --type spam|mislabeled|malware|scam|other [--relay ws://a | --relays a,b]",
 	"  nf torznab --port 9117 --relay ws://a [--json]   (Torznab indexer at /api)",
-	"  nf serve|hf-proxy [--port 8765] [--cache-dir <path>] [--no-p2p] [--no-upstream] [--relay ws://...]   (local HF_ENDPOINT proxy)",
+	"  nf ui [--port 8765] [--no-open] [--cache-dir <path>] [--relay ws://...]   (local web UI + HF_ENDPOINT mirror)",
+	"  nf serve|hf-proxy [--ui] [--port 8765] [--cache-dir <path>] [--no-p2p] [--no-upstream] [--relay ws://...]   (local HF_ENDPOINT proxy)",
 	"  nf upgrade [--check] [--force] [--version vX.Y.Z]   (verify SHA-256 & self-update)",
 	"  nf version | --version",
 }, "\n")
@@ -280,6 +281,23 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		if len(relays) == 0 {
 			return 0, errors.New("torznab: --relay ws://a or --relays a,b is required")
 		}
+	case "ui":
+		port := Flag(args, "port")
+		if port != "" {
+			n, ok := tsInt(port)
+			if !ok || n < 0 || n > 65535 {
+				return 0, errors.New("ui: --port must be an integer 0-65535")
+			}
+		}
+		if _, err := durationFlag(args, "peer-timeout"); err != nil {
+			return 0, err
+		}
+		if _, err := durationFlag(args, "stall-timeout"); err != nil {
+			return 0, err
+		}
+		if err := validateEngineOptions(args); err != nil {
+			return 0, err
+		}
 	case "serve", "hf-proxy":
 		port := Flag(args, "port")
 		if port != "" {
@@ -288,12 +306,14 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 				return 0, errors.New("serve: --port must be an integer 0-65535")
 			}
 		}
-		relays := RelayList(args)
-		if len(relays) == 0 {
-			relays = envRelays()
-		}
-		if len(relays) == 0 {
-			return 0, errors.New("serve: --relay ws://a or --relays a,b is required")
+		if !HasFlag(args, "ui") {
+			relays := RelayList(args)
+			if len(relays) == 0 {
+				relays = envRelays()
+			}
+			if len(relays) == 0 {
+				return 0, errors.New("serve: --relay ws://a or --relays a,b is required")
+			}
 		}
 		if _, err := durationFlag(args, "peer-timeout"); err != nil {
 			return 0, err

@@ -85,6 +85,8 @@ type Options struct {
 	CacheTTL         time.Duration
 	EngineOptions    bt.EngineOptions
 	IPFSGateways     []string
+	// Optional embedded local web UI handler (`nf ui` / `nf serve --ui`).
+	UIHandler http.Handler
 	// Test hooks (nil => production defaults).
 	LoadEvents func(ctx context.Context) ([]*nostr.ParsedModelEvent, error)
 	HTTPClient *http.Client
@@ -571,6 +573,12 @@ type Server struct {
 	httpClient *http.Client
 	log        io.Writer
 
+	relaysMu sync.RWMutex
+	relays   []string
+
+	uiMu      sync.RWMutex
+	uiHandler http.Handler
+
 	eventsMu     sync.Mutex
 	cachedEvents []*nostr.ParsedModelEvent
 	cachedAt     time.Time
@@ -628,12 +636,58 @@ func NewServer(opts Options) (*Server, error) {
 		upstream:   upstream,
 		httpClient: client,
 		log:        logW,
+		relays:     append([]string(nil), opts.Relays...),
+		uiHandler:  opts.UIHandler,
 		inFlight:   map[string]*flightCall{},
 	}, nil
 }
 
 // CacheDir returns the resolved absolute cache directory.
 func (s *Server) CacheDir() string { return s.cacheDir }
+
+// SetUIHandler attaches or replaces the local web UI handler.
+func (s *Server) SetUIHandler(h http.Handler) {
+	s.uiMu.Lock()
+	s.uiHandler = h
+	s.uiMu.Unlock()
+}
+
+// Relays returns a copy of the currently configured Nostr relay URLs.
+func (s *Server) Relays() []string {
+	s.relaysMu.RLock()
+	defer s.relaysMu.RUnlock()
+	return append([]string(nil), s.relays...)
+}
+
+// SetRelays updates the active relay list and invalidates the cached relay catalog.
+func (s *Server) SetRelays(next []string) {
+	s.relaysMu.Lock()
+	s.relays = append([]string(nil), next...)
+	s.relaysMu.Unlock()
+	s.InvalidateCatalog()
+}
+
+// InvalidateCatalog marks the in-memory relay catalog stale so the next GetEvents refreshes.
+func (s *Server) InvalidateCatalog() {
+	s.eventsMu.Lock()
+	s.cachedAt = time.Time{}
+	s.eventsMu.Unlock()
+}
+
+// GetCachedEventsOnly returns currently cached relay events without making network requests.
+func (s *Server) GetCachedEventsOnly() []*nostr.ParsedModelEvent {
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	return append([]*nostr.ParsedModelEvent(nil), s.cachedEvents...)
+}
+
+// GetEvents fetches (or returns TTL-cached) parsed kind-2003 relay events.
+func (s *Server) GetEvents(ctx context.Context, force bool) ([]*nostr.ParsedModelEvent, error) {
+	if force {
+		s.InvalidateCatalog()
+	}
+	return s.getEvents(ctx)
+}
 
 // Close tears down any lazily started BitTorrent engine.
 func (s *Server) Close() {
@@ -647,7 +701,7 @@ func (s *Server) Close() {
 
 func (s *Server) getEvents(ctx context.Context) ([]*nostr.ParsedModelEvent, error) {
 	s.eventsMu.Lock()
-	if len(s.cachedEvents) > 0 && time.Since(s.cachedAt) < s.opts.CacheTTL {
+	if len(s.cachedEvents) > 0 && !s.cachedAt.IsZero() && time.Since(s.cachedAt) < s.opts.CacheTTL {
 		evs := s.cachedEvents
 		s.eventsMu.Unlock()
 		return evs, nil
@@ -659,7 +713,7 @@ func (s *Server) getEvents(ctx context.Context) ([]*nostr.ParsedModelEvent, erro
 	if s.opts.LoadEvents != nil {
 		evs, err = s.opts.LoadEvents(ctx)
 	} else {
-		evs, err = queryRelayEvents(s.opts.Relays)
+		evs, err = queryRelayEvents(s.Relays())
 	}
 	if err != nil {
 		return nil, err
@@ -999,15 +1053,15 @@ func (s *Server) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServeHTTP handles incoming Hugging Face Hub HTTP requests.
+func isLocalUIPath(p string) bool {
+	return p == "/" || p == "/ui" || p == "/ui/" ||
+		p == "/favicon.ico" || p == "/favicon.svg" ||
+		strings.HasPrefix(p, "/api/local/")
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isLoopbackBind(s.host) && (!isAllowedHostHeader(r.Host) || !isAllowedOrigin(r)) {
 		sendJSON(w, http.StatusForbidden, map[string]any{"error": "Forbidden host or cross-site origin"})
-		return
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		sendJSON(w, http.StatusMethodNotAllowed, map[string]any{
-			"error": "Method not allowed (read-only HF_ENDPOINT proxy)",
-		})
 		return
 	}
 
@@ -1023,6 +1077,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.uiMu.RLock()
+	uiH := s.uiHandler
+	s.uiMu.RUnlock()
+	if uiH != nil && isLocalUIPath(rawPath) {
+		uiH.ServeHTTP(w, r)
+		return
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]any{
+			"error": "Method not allowed (read-only HF_ENDPOINT proxy)",
+		})
+		return
+	}
+
 	route, perr := ParsePath(rawPath)
 	if errors.Is(perr, ErrInvalidPath) {
 		sendJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid path"})
@@ -1035,7 +1104,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if route.Kind == "health" {
 		evs, _ := s.getEvents(r.Context())
-		relays := s.opts.Relays
+		relays := s.Relays()
 		if relays == nil {
 			relays = []string{}
 		}

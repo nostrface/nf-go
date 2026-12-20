@@ -1,6 +1,6 @@
 # nf-go — Go CLI for NostrFace
 
-Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching, SHA-256 verification, BEP-47/52 hybrid torrent packing & slice seeding, local `HF_ENDPOINT` proxy (`nf serve`), IPFS fallback & 6529 pin enrichment, Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
+Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching, SHA-256 verification, BEP-47/52 hybrid torrent packing & slice seeding, embedded local web UI (`nf ui` / `nf serve --ui`), local `HF_ENDPOINT` proxy (`nf serve`), IPFS fallback & 6529 pin enrichment, Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
 
 ## Build & Test
 
@@ -12,7 +12,10 @@ go test -race ./...
 
 ## Features
 
-- **Native BitTorrent P2P Engine (`internal/bt/engine.go`):** Powered by `github.com/anacrolix/torrent` (TCP, uTP, DHT, trackers, upload/download rate caps) with a virtual BEP-47 `.pad/*` chunk store (zero `.pad/` files written to disk).
+- **Native BitTorrent P2P Engine (`internal/bt/engine.go`):** Powered by `github.com/anacrolix/torrent` (TCP, uTP, DHT, trackers, upload/download rate caps) with a virtual BEP-47 `.pad/*` chunk store (zero `.pad/` files written to disk) and automatic ephemeral port fallback when port `6881` is already bound.
+- **Embedded Zero-CDN Local Web UI (`nf ui` / `nf serve --ui`):**
+  - Single-file Stitch dark/light dashboard embedded via `//go:embed`, served alongside the local `HF_ENDPOINT` proxy and guarded by loopback `Host`/`Origin`/`Sec-Fetch-Site` checks plus per-session constant-time `X-NF-Token` verification.
+  - Manage local Nostr signing keys (`~/.config/nostrface/nkey`, `0600`), multi-relay lists (`seeder.json`), 8 GiB slice pulls, GGUF local runner (`nf run`), zero-copy local cache cross-seeding, and one-click Ollama GGUF BEP-47/52 publishing & seeding with automatic state resume (`ui_state.json`) and ETag-revalidated local `stats.json` caching.
 - **Local `HF_ENDPOINT` Proxy (`nf serve` / `nf hf-proxy`):**
   - Drop-in local Hugging Face Hub mirror (`export HF_ENDPOINT=http://127.0.0.1:8765`) for `transformers`, `huggingface_hub`, `vllm`, and `diffusers`.
   - Serves `/health`, `/api/{models|datasets}/{org}/{repo}`, `/api/{models|datasets}/{org}/{repo}/tree/{rev}`, and `HEAD`/`GET` resolve endpoints with `206 Range` support.
@@ -37,6 +40,9 @@ go test -race ./...
 ```bash
 # Start local HF_ENDPOINT proxy (127.0.0.1:8765)
 nf serve --port 8765
+
+# Launch the embedded local web UI + HF_ENDPOINT proxy
+nf ui --port 8765
 
 # Pull & seed a single 8 GiB piece-aligned slice
 nf pull deepseek-ai/DeepSeek-R1 --slice s00 --seed

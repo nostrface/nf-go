@@ -40,6 +40,8 @@ var defaultBooleanFlags = map[string]bool{
 	"no-startup":          true,
 	"no-cross-seed":       true,
 	"uninstall":           true,
+	"ui":                  true,
+	"no-open":             true,
 	"help":                true,
 }
 

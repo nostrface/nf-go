@@ -39,7 +39,7 @@ const (
 	connectGraceAfterFirst = 1500 * time.Millisecond
 	// maxSingleConnectTimeout caps each individual relay handshake so a dead
 	// secondary relay never stalls startup for 30s+.
-	maxSingleConnectTimeout = 5000 * time.Millisecond
+	maxSingleConnectTimeout = 10000 * time.Millisecond
 	// queryGraceAfterFirstEOSE is how long Query waits for slower secondary
 	// relays after the first relay responds with EOSE.
 	queryGraceAfterFirstEOSE = 1500 * time.Millisecond
