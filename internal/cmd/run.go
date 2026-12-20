@@ -12,6 +12,7 @@ import (
 
 	"github.com/nostrface/nf-go/internal/cli"
 	"github.com/nostrface/nf-go/internal/download"
+	hfgo "github.com/nostrface/nf-go/internal/hf"
 	"github.com/nostrface/nf-go/internal/nostr"
 	"github.com/nostrface/nf-go/internal/runrt"
 )
@@ -20,12 +21,16 @@ func init() { cli.Hooks["run"] = runRun }
 
 var infoHashRe = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
 
-// runRun implements run.ts runRun: resolve the model event, verify the
-// cache dir, plan the runtime, and either dry-run or launch it.
+// runRun implements run.ts runRun: resolve the model event (falling back to
+// Hugging Face Hub when unarchived unless --no-upstream), verify the cache
+// dir, plan the runtime, and either dry-run or launch it.
 func runRun(a *cli.ParsedArgs) (int, error) {
 	target := a.Positional[0]
 	relays := resolveRelays(a)
 	revision := cli.Flag(a, "revision")
+	if revision == "" {
+		revision = cli.Flag(a, "rev")
+	}
 	authors := trustedAuthors(a)
 	dir := cli.Flag(a, "dir")
 	file := cli.Flag(a, "file")
@@ -47,7 +52,7 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 		port = v
 	}
 
-	ev, err := resolveRunTarget(target, relays, revision, authors)
+	ev, hfImp, hfGitOids, err := resolveRunTargetWithHF(target, relays, revision, authors, a)
 	if err != nil {
 		return 0, err
 	}
@@ -74,6 +79,8 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 			return 0, err
 		}
 		modelDir = abs
+	} else if hfImp != nil && ev.InfoHashHex == "" {
+		modelDir = runrt.ResolveModelCacheDir(hfSyntheticCacheKey(hfImp))
 	} else {
 		modelDir = runrt.ResolveModelCacheDir(ev.InfoHashHex)
 	}
@@ -100,7 +107,7 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 		return 0, err
 	}
 
-	checks := download.VerifyAgainstEvent(toDownloadFiles(ev.Files), modelDir)
+	checks := verifyRunFiles(ev.Files, hfGitOids, modelDir)
 	cached := len(checks) > 0 && download.AllVerified(checks)
 	var tampered []download.Result
 	for _, c := range checks {
@@ -132,8 +139,6 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 	}
 
 	if !cached {
-		// Pull verified weights via the shared download path (web seeds;
-		// no BitTorrent engine). Revision falls back to --revision like TS.
 		pullRevision := revision
 		if ev.Revision != "" {
 			pullRevision = ev.Revision
@@ -143,7 +148,14 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 		if id := strings.ToLower(strings.TrimSpace(target)); nostr.IsValidOAPContentID(id) {
 			pullTarget = id
 		}
-		rc, derr := runDownloadCore(pullTarget, modelDir, relays, pullRevision, authors, !noP2p, trackers, false, &buf)
+		rc, derr := runDownloadCoreWithOpts(pullTarget, modelDir, relays, pullRevision, authors, !noP2p, trackers, false, downloadRunOpts{
+			Args:              a,
+			NoUpstream:        isUpstreamDisabled(a),
+			Publish:           cli.HasFlag(a, "publish"),
+			Nsec:              cli.Flag(a, "nsec"),
+			NoDefaultTrackers: cli.HasFlag(a, "no-default-trackers"),
+			HFMirrors:         resolveHFMirrors(a),
+		}, &buf)
 		if derr != nil {
 			return 0, derr
 		}
@@ -157,7 +169,7 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 			}{false, "failed to pull verified weights before load", ev.ModelID, modelDir, strings.TrimSpace(buf.String())})
 			return rc, nil
 		}
-		checks = download.VerifyAgainstEvent(toDownloadFiles(ev.Files), modelDir)
+		checks = verifyRunFiles(ev.Files, hfGitOids, modelDir)
 		if !(len(checks) > 0 && download.AllVerified(checks)) {
 			writeJSON(os.Stdout, struct {
 				OK       bool              `json:"ok"`
@@ -236,6 +248,75 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 		return exitCode(err), nil
 	}
 	return 0, nil
+}
+
+func verifyRunFiles(files []nostr.ParsedModelFile, hfGitOids map[string]string, modelDir string) []download.Result {
+	checks := download.VerifyAgainstEvent(toDownloadFiles(files), modelDir)
+	if len(hfGitOids) == 0 {
+		return checks
+	}
+	for i, c := range checks {
+		if c.Status != download.StatusNoHashPublished {
+			continue
+		}
+		f := files[i]
+		dest, ok := download.SafeJoin(modelDir, f.Name)
+		if !ok {
+			checks[i] = download.Result{Name: f.Name, Status: download.StatusMissing, Error: "unsafe path"}
+			continue
+		}
+		st, err := os.Stat(dest)
+		if err != nil || !st.Mode().IsRegular() {
+			checks[i] = download.Result{Name: f.Name, Status: download.StatusMissing, Expected: hfGitOids[f.Name]}
+			continue
+		}
+		if shaHex, ok := verifyLocalNonLFSFile(dest, f.Size, hfGitOids[f.Name]); ok {
+			checks[i] = download.Result{
+				Name:     f.Name,
+				Status:   download.StatusVerified,
+				Size:     st.Size(),
+				Expected: hfGitOids[f.Name],
+				Actual:   shaHex,
+			}
+		} else {
+			checks[i] = download.Result{
+				Name:     f.Name,
+				Status:   download.StatusTampered,
+				Size:     st.Size(),
+				Expected: hfGitOids[f.Name],
+			}
+		}
+	}
+	return checks
+}
+
+func resolveRunTargetWithHF(target string, relays []string, revision string, authors []string, a *cli.ParsedArgs) (*nostr.ParsedModelEvent, *hfgo.Import, map[string]string, error) {
+	clean := strings.TrimSpace(target)
+	if infoHashRe.MatchString(clean) {
+		ev, err := resolveRunTarget(clean, relays, revision, authors)
+		return ev, nil, nil, err
+	}
+	byOAP := nostr.IsValidOAPContentID(strings.ToLower(clean))
+	lookupID := clean
+	if !byOAP {
+		if normID, _, _ := normalizeHFTarget(clean, a); normID != "" {
+			lookupID = normID
+		}
+	}
+	ev, relayErr := resolveRunTarget(lookupID, relays, revision, authors)
+	if ev != nil {
+		return ev, nil, nil, nil
+	}
+	if !byOAP && !isUpstreamDisabled(a) && len(authors) == 0 {
+		if imp, hfErr := fetchHFUpstreamRepo(clean, revision, false, a); hfErr == nil && imp != nil {
+			synth, gitOids := hfImportToSyntheticEvent(imp)
+			return synth, imp, gitOids, nil
+		}
+	}
+	if relayErr != nil {
+		return nil, nil, nil, relayErr
+	}
+	return nil, nil, nil, nil
 }
 
 // resolveRunTarget resolves a run target: an infohash (40-64 hex) or a

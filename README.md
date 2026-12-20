@@ -13,9 +13,13 @@ go test -race ./...
 ## Features
 
 - **Native BitTorrent P2P Engine (`internal/bt/engine.go`):** Powered by `github.com/anacrolix/torrent` (TCP, uTP, DHT, trackers, upload/download rate caps) with a virtual BEP-47 `.pad/*` chunk store (zero `.pad/` files written to disk) and automatic ephemeral port fallback when port `6881` is already bound.
+- **Universal Hugging Face Upstream Fallback (`nf` as a Drop-In `hf` Replacement):**
+  - `nf pull`, `nf run`, `nf info`, `nf search` (`--hf`), `nf revisions`, `nf seed --publish`, `nf serve`, and `nf ui` query NostrFace `kind:2003` relays first and seamlessly fall back to Hugging Face Hub when a model or dataset isn't archived yet (`--no-upstream` / `NF_NO_UPSTREAM=1` to force relay-only mode).
+  - Cryptographically verifies LFS weights via streamed SHA-256 and non-LFS Git files (`config.json`, `tokenizer.json`, `README.md`) via exact byte size + Git blob SHA-1 (`blob <size>\0`) before atomic rename.
+  - One-step auto-archive: `nf pull <org/name> --publish [--seed]` pulls from Hugging Face, packs a deterministic BEP-47/52 hybrid `.torrent`, signs & publishes a `kind:2003` event pinned to the commit revision, and seeds immediately.
 - **Embedded Zero-CDN Local Web UI (`nf ui` / `nf serve --ui`):**
   - Single-file Stitch dark/light dashboard embedded via `//go:embed`, served alongside the local `HF_ENDPOINT` proxy and guarded by loopback `Host`/`Origin`/`Sec-Fetch-Site` checks plus per-session constant-time `X-NF-Token` verification.
-  - Manage local Nostr signing keys (`~/.config/nostrface/nkey`, `0600`), multi-relay lists (`seeder.json`), 8 GiB slice pulls, GGUF local runner (`nf run`), zero-copy local cache cross-seeding, and one-click Ollama GGUF BEP-47/52 publishing & seeding with automatic state resume (`ui_state.json`) and ETag-revalidated local `stats.json` caching.
+  - Manage local Nostr signing keys (`~/.config/nostrface/nkey`, `0600`), multi-relay lists (`seeder.json`), unarchived Hugging Face discovery (`Pull & Archive`), 8 GiB slice pulls, GGUF local runner (`nf run`), zero-copy local cache cross-seeding, and one-click Ollama GGUF BEP-47/52 publishing & seeding with automatic state resume (`ui_state.json`) and ETag-revalidated local `stats.json` caching.
 - **Local `HF_ENDPOINT` Proxy (`nf serve` / `nf hf-proxy`):**
   - Drop-in local Hugging Face Hub mirror (`export HF_ENDPOINT=http://127.0.0.1:8765`) for `transformers`, `huggingface_hub`, `vllm`, and `diffusers`.
   - Serves `/health`, `/api/{models|datasets}/{org}/{repo}`, `/api/{models|datasets}/{org}/{repo}/tree/{rev}`, and `HEAD`/`GET` resolve endpoints with `206 Range` support.
@@ -43,6 +47,9 @@ nf serve --port 8765
 
 # Launch the embedded local web UI + HF_ENDPOINT proxy
 nf ui --port 8765
+
+# Pull any Hugging Face model (even if unarchived) and auto-archive + seed on NostrFace
+nf pull Qwen/Qwen3-8B-GGUF --publish --seed
 
 # Pull & seed a single 8 GiB piece-aligned slice
 nf pull deepseek-ai/DeepSeek-R1 --slice s00 --seed

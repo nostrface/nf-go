@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/nostrface/nf-go/internal/cli"
+	hfgo "github.com/nostrface/nf-go/internal/hf"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
 
@@ -14,6 +15,7 @@ type infoFileOut struct {
 	Name       string `json:"name"`
 	Size       int64  `json:"size"`
 	SHA256     string `json:"sha256,omitempty"`
+	GitOid     string `json:"gitOid,omitempty"`
 	PiecesRoot string `json:"piecesRoot,omitempty"`
 }
 
@@ -24,6 +26,8 @@ type infoWebSeedOut struct {
 
 type infoOutput struct {
 	OK             bool             `json:"ok"`
+	Archived       *bool            `json:"archived,omitempty"`
+	Source         string           `json:"source,omitempty"`
 	ModelID        string           `json:"modelId"`
 	Title          string           `json:"title"`
 	License        string           `json:"license,omitempty"`
@@ -52,29 +56,33 @@ type infoOutput struct {
 }
 
 // runInfo resolves the latest kind-2003 event for a model id from the relay
-// pool and prints the parsed event + magnet (info.ts).
+// pool (falling back to Hugging Face Hub when unarchived unless --no-upstream)
+// and prints the parsed manifest + magnet (info.ts).
 func runInfo(a *cli.ParsedArgs) (int, error) {
-	modelID := a.Positional[0]
+	rawTarget := a.Positional[0]
+	cleanID, _, _ := normalizeHFTarget(rawTarget, a)
+	modelID := rawTarget
+	if cleanID != "" && !nostr.IsValidOAPContentID(strings.ToLower(strings.TrimSpace(rawTarget))) {
+		modelID = cleanID
+	}
 	relays := resolveRelays(a)
+	rev := cli.Flag(a, "revision")
+	if rev == "" {
+		rev = cli.Flag(a, "rev")
+	}
 	targetLower := strings.ToLower(strings.TrimSpace(modelID))
 	byOAP := nostr.IsValidOAPContentID(targetLower)
 	var (
-		events []*nostr.ParsedModelEvent
-		err    error
+		events   []*nostr.ParsedModelEvent
+		relayErr error
 	)
 	if byOAP {
-		events, err = queryOAPEvents(relays, targetLower)
-		if err != nil {
-			return 0, err
-		}
+		events, relayErr = queryOAPEvents(relays, targetLower)
 	} else {
-		events, err = queryModelEvents(relays, map[string]any{
+		events, relayErr = queryModelEvents(relays, map[string]any{
 			"kinds": []int{nostr.ModelEventKind},
 			"#d":    []string{modelID},
 		})
-		if err != nil {
-			return 0, err
-		}
 	}
 	var latest *nostr.ParsedModelEvent
 	for _, p := range events {
@@ -85,11 +93,22 @@ func runInfo(a *cli.ParsedArgs) (int, error) {
 		} else if p.ModelID != modelID {
 			continue
 		}
+		if rev != "" && !revisionMatches(p.Revision, rev) {
+			continue
+		}
 		if latest == nil || p.Event.CreatedAt > latest.Event.CreatedAt {
 			latest = p
 		}
 	}
 	if latest == nil {
+		if !byOAP && !isUpstreamDisabled(a) {
+			if imp, hfErr := fetchHFUpstreamRepo(rawTarget, rev, false, a); hfErr == nil && imp != nil {
+				return 0, writeJSON(os.Stdout, buildHFInfoOutput(imp))
+			}
+		}
+		if relayErr != nil {
+			return 0, relayErr
+		}
 		writeJSONCompact(os.Stdout, jsonError{
 			OK:    false,
 			Error: "no kind-2003 event found for " + modelID,
@@ -129,4 +148,60 @@ func runInfo(a *cli.ParsedArgs) (int, error) {
 	}
 	out.Categories = latest.Categories
 	return 0, writeJSON(os.Stdout, out)
+}
+
+func buildHFInfoOutput(imp *hfgo.Import) infoOutput {
+	archived := false
+	modelType := nostr.ModelTypeModel
+	if imp.Type == hfgo.DatasetRepo {
+		modelType = nostr.ModelTypeDataset
+	}
+	files := make([]infoFileOut, 0, len(imp.Files))
+	for _, f := range imp.Files {
+		var sz int64
+		if f.Size != nil {
+			sz = *f.Size
+		}
+		files = append(files, infoFileOut{
+			Name:   f.Name,
+			Size:   sz,
+			SHA256: f.SHA256,
+			GitOid: f.GitOid,
+		})
+	}
+	webSeeds := []string{}
+	webSeedEntries := []infoWebSeedOut{}
+	if imp.WebSeed != "" {
+		webSeeds = []string{imp.WebSeed}
+		webSeedEntries = []infoWebSeedOut{{URL: imp.WebSeed, Flat: true}}
+	}
+	formats := imp.Formats
+	if formats == nil {
+		formats = []string{}
+	}
+	return infoOutput{
+		OK:             true,
+		Archived:       &archived,
+		Source:         imp.Source,
+		ModelID:        imp.ModelID,
+		Title:          imp.Title,
+		License:        imp.License,
+		Architecture:   imp.Architecture,
+		Params:         imp.Params,
+		Type:           modelType,
+		Revision:       imp.Revision,
+		Upstream:       imp.Upstream,
+		Formats:        formats,
+		TotalSize:      imp.TotalSize,
+		InfoHash:       "",
+		Files:          files,
+		WebSeeds:       webSeeds,
+		WebSeedEntries: webSeedEntries,
+		Categories:     imp.Tags,
+		Description:    "",
+		Pubkey:         "",
+		CreatedAt:      0,
+		Magnet:         "",
+		Event:          nil,
+	}
 }

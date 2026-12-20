@@ -42,6 +42,7 @@ var defaultBooleanFlags = map[string]bool{
 	"uninstall":           true,
 	"ui":                  true,
 	"no-open":             true,
+	"hf":                  true,
 	"help":                true,
 }
 

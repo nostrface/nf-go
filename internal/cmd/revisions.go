@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nostrface/nf-go/internal/cli"
+	hfgo "github.com/nostrface/nf-go/internal/hf"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
 
@@ -18,6 +19,7 @@ type revisionItem struct {
 	Key        string `json:"key"`
 	Short      string `json:"short"`
 	Revision   string `json:"revision,omitempty"`
+	Title      string `json:"title,omitempty"`
 	InfoHash   string `json:"infoHash"`
 	InfoHashV2 string `json:"infoHashV2,omitempty"`
 	TotalSize  int64  `json:"totalSize"`
@@ -102,17 +104,14 @@ func buildRevisionList(events []*nostr.ParsedModelEvent) []revisionItem {
 }
 
 func runRevisions(a *cli.ParsedArgs) (int, error) {
-	modelID := a.Positional[0]
+	rawTarget := a.Positional[0]
+	cleanID, _, _ := normalizeHFTarget(rawTarget, a)
+	modelID := rawTarget
+	if cleanID != "" {
+		modelID = cleanID
+	}
 	relays := resolveRelays(a)
 	authors := trustedAuthors(a)
-
-	events, err := queryModelEvents(relays, map[string]any{
-		"kinds": []int{nostr.ModelEventKind},
-		"#d":    []string{modelID},
-	})
-	if err != nil {
-		return 0, err
-	}
 
 	var authorSet map[string]bool
 	if len(authors) > 0 {
@@ -124,6 +123,14 @@ func runRevisions(a *cli.ParsedArgs) (int, error) {
 			}
 			authorSet[pk] = true
 		}
+	}
+
+	events, relayErr := queryModelEvents(relays, map[string]any{
+		"kinds": []int{nostr.ModelEventKind},
+		"#d":    []string{modelID},
+	})
+	if relayErr != nil && (isUpstreamDisabled(a) || len(authors) > 0) {
+		return 0, relayErr
 	}
 
 	filtered := make([]*nostr.ParsedModelEvent, 0, len(events))
@@ -142,6 +149,29 @@ func runRevisions(a *cli.ParsedArgs) (int, error) {
 
 	revs := buildRevisionList(filtered)
 	if len(revs) == 0 {
+		if !isUpstreamDisabled(a) && len(authors) == 0 {
+			if hfRevs, resolvedID, ok := fetchHFUpstreamRevisions(rawTarget, a); ok && len(hfRevs) > 0 {
+				archived := false
+				return 0, writeJSON(os.Stdout, struct {
+					OK        bool           `json:"ok"`
+					Archived  *bool          `json:"archived,omitempty"`
+					Source    string         `json:"source,omitempty"`
+					ModelID   string         `json:"modelId"`
+					Total     int            `json:"total"`
+					Revisions []revisionItem `json:"revisions"`
+				}{
+					OK:        true,
+					Archived:  &archived,
+					Source:    "huggingface.co",
+					ModelID:   resolvedID,
+					Total:     len(hfRevs),
+					Revisions: hfRevs,
+				})
+			}
+		}
+		if relayErr != nil {
+			return 0, relayErr
+		}
 		writeJSONCompact(os.Stdout, struct {
 			OK      bool   `json:"ok"`
 			ModelID string `json:"modelId"`
@@ -165,4 +195,50 @@ func runRevisions(a *cli.ParsedArgs) (int, error) {
 		Total:     len(revs),
 		Revisions: revs,
 	})
+}
+
+func fetchHFUpstreamRevisions(rawTarget string, a *cli.ParsedArgs) ([]revisionItem, string, bool) {
+	imp, err := fetchHFUpstreamRepo(rawTarget, "", true, a)
+	if err != nil || imp == nil {
+		return nil, "", false
+	}
+	endpoint := resolveUpstreamEndpoint(a)
+	commits, _ := hfgo.FetchCommits(imp.ModelID, hfgo.FetchOptions{
+		Type:       imp.Type,
+		Endpoint:   endpoint,
+		HTTPClient: testHFHTTPClient,
+	})
+	if len(commits) == 0 && imp.Revision != "" {
+		commits = []hfgo.CommitInfo{{ID: imp.Revision}}
+	}
+	if len(commits) == 0 {
+		return nil, imp.ModelID, false
+	}
+	out := make([]revisionItem, 0, len(commits))
+	for idx, c := range commits {
+		short := c.ID
+		if len(short) > 10 {
+			short = short[:10]
+		}
+		totalSize := int64(0)
+		fileCount := 0
+		if idx == 0 || c.ID == imp.Revision {
+			totalSize = imp.TotalSize
+			fileCount = len(imp.Files)
+		}
+		out = append(out, revisionItem{
+			Key:       c.ID,
+			Short:     short,
+			Revision:  c.ID,
+			Title:     c.Title,
+			InfoHash:  "",
+			TotalSize: totalSize,
+			Files:     fileCount,
+			FirstSeen: c.CreatedAt,
+			CreatedAt: c.CreatedAt,
+			IsLatest:  idx == 0,
+			IsGenesis: idx == len(commits)-1,
+		})
+	}
+	return out, imp.ModelID, true
 }

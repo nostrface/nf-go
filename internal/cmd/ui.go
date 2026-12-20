@@ -25,6 +25,7 @@ import (
 
 	"github.com/nostrface/nf-go/internal/bt"
 	"github.com/nostrface/nf-go/internal/cli"
+	hfgo "github.com/nostrface/nf-go/internal/hf"
 	"github.com/nostrface/nf-go/internal/hfproxy"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
@@ -1616,6 +1617,8 @@ func (u *uiState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		u.handleStatus(w, r)
 	case isGetOrHead && pathname == "/api/local/catalog":
 		u.handleCatalog(w, r)
+	case isGetOrHead && pathname == "/api/local/hf-search":
+		u.handleHFSearch(w, r)
 	case isGetOrHead && pathname == "/api/local/slices":
 		u.handleSlices(w, r)
 	case isGetOrHead && pathname == "/api/local/scan":
@@ -1823,14 +1826,120 @@ func (u *uiState) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	writeUIJSON(w, r, http.StatusOK, payload)
 }
 
+func hfImportToUICatalogItem(imp *hfgo.Import) map[string]any {
+	estSlices := int64(1)
+	if imp.TotalSize > 0 {
+		estSlices = (imp.TotalSize + uiSliceTargetB - 1) / uiSliceTargetB
+		if estSlices < 1 {
+			estSlices = 1
+		}
+	}
+	formats := imp.Formats
+	if formats == nil {
+		formats = []string{}
+	}
+	webSeeds := 0
+	if imp.WebSeed != "" {
+		webSeeds = 1
+	}
+	return map[string]any{
+		"modelId":    imp.ModelID,
+		"title":      imp.Title,
+		"type":       string(imp.Type),
+		"totalSize":  imp.TotalSize,
+		"fileCount":  len(imp.Files),
+		"sliceCount": estSlices,
+		"formats":    formats,
+		"seeders":    0,
+		"leechers":   0,
+		"webSeeds":   webSeeds,
+		"infoHash":   "",
+		"infoHashV2": nil,
+		"ipfsCids":   []string{},
+		"eventId":    "",
+		"revision":   imp.Revision,
+		"upstream":   imp.Upstream,
+		"createdAt":  0,
+		"archived":   false,
+		"source":     "hf",
+	}
+}
+
+func (u *uiState) handleHFSearch(w http.ResponseWriter, r *http.Request) {
+	rawQ := strings.TrimSpace(r.URL.Query().Get("q"))
+	if rawQ == "" {
+		writeUIJSON(w, r, http.StatusOK, map[string]any{"ok": true, "count": 0, "items": []map[string]any{}})
+		return
+	}
+	var parsedArgs *cli.ParsedArgs
+	if r.URL.Query().Get("dataset") == "1" {
+		parsedArgs = &cli.ParsedArgs{Flags: map[string][]string{"dataset": {"true"}}}
+	}
+	cleanID, repoType, _ := normalizeHFTarget(rawQ, parsedArgs)
+	q := rawQ
+	if strings.HasPrefix(rawQ, "http://") || strings.HasPrefix(rawQ, "https://") ||
+		strings.HasPrefix(rawQ, "datasets/") || strings.HasPrefix(rawQ, "models/") {
+		q = cleanID
+	}
+
+	var cachedEvents []*nostr.ParsedModelEvent
+	if u.proxy != nil {
+		cachedEvents = u.proxy.GetCachedEventsOnly()
+	}
+	localCatalog := u.mergedCatalogItems(r.Context(), cachedEvents, true, false)
+	seen := make(map[string]bool, len(localCatalog))
+	for _, item := range localCatalog {
+		if id := strings.ToLower(asString(item["modelId"])); id != "" {
+			seen[id] = true
+		}
+	}
+
+	items := []map[string]any{}
+	if strings.Contains(cleanID, "/") && hfgo.IsRepoID(cleanID) && !seen[strings.ToLower(cleanID)] {
+		if imp, err := fetchHFUpstreamRepo(rawQ, "", true, parsedArgs); err == nil && imp != nil {
+			seen[strings.ToLower(imp.ModelID)] = true
+			items = append(items, hfImportToUICatalogItem(imp))
+		}
+	}
+	hits, err := hfgo.SearchRepos(q, hfgo.SearchOptions{
+		Type:       repoType,
+		Limit:      15,
+		Endpoint:   resolveUpstreamEndpoint(nil),
+		HTTPClient: testHFHTTPClient,
+	})
+	for _, imp := range hits {
+		key := strings.ToLower(imp.ModelID)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		items = append(items, hfImportToUICatalogItem(imp))
+	}
+	payload := map[string]any{
+		"ok":    true,
+		"count": len(items),
+		"items": items,
+	}
+	if err != nil && len(items) == 0 {
+		payload["warning"] = err.Error()
+	}
+	writeUIJSON(w, r, http.StatusOK, payload)
+}
+
 func (u *uiState) handleSlices(w http.ResponseWriter, r *http.Request) {
-	modelID := strings.TrimSpace(r.URL.Query().Get("id"))
-	if modelID == "" {
+	rawID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if rawID == "" {
 		writeUIJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "Missing ?id=<org/repo>"})
 		return
 	}
+	cleanID, _, _ := normalizeHFTarget(rawID, nil)
+	modelID := rawID
+	if cleanID != "" {
+		modelID = cleanID
+	}
 	want := strings.ToLower(modelID)
 	var found *nostr.ParsedModelEvent
+	fromHF := false
 	if u.proxy != nil {
 		evs, _ := u.proxy.GetEvents(r.Context(), false)
 		for _, ev := range evs {
@@ -1857,8 +1966,14 @@ func (u *uiState) handleSlices(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if found == nil && !isUpstreamDisabled(nil) {
+		if imp, hfErr := fetchHFUpstreamRepo(rawID, "", false, nil); hfErr == nil && imp != nil {
+			found, _ = hfImportToSyntheticEvent(imp)
+			fromHF = true
+		}
+	}
 	if found == nil {
-		writeUIJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": fmt.Sprintf("Model %s not found on relays", modelID)})
+		writeUIJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": fmt.Sprintf("Model %s not found on relays or Hugging Face", modelID)})
 		return
 	}
 	rawSlices := nostr.PartitionModelSlices(found.Files, 0)
@@ -1871,10 +1986,16 @@ func (u *uiState) handleSlices(w http.ResponseWriter, r *http.Request) {
 			"fileCount": len(s.Files),
 		})
 	}
+	src := "relay"
+	if fromHF {
+		src = "hf"
+	}
 	writeUIJSON(w, r, http.StatusOK, map[string]any{
-		"ok":      true,
-		"modelId": found.ModelID,
-		"slices":  slices,
+		"ok":       true,
+		"modelId":  found.ModelID,
+		"archived": !fromHF,
+		"source":   src,
+		"slices":   slices,
 	})
 }
 
@@ -1955,16 +2076,39 @@ func (u *uiState) handlePull(w http.ResponseWriter, r *http.Request) {
 		writeUIJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	modelID := strings.TrimSpace(asString(req["modelId"]))
-	if modelID == "" {
+	rawModelID := strings.TrimSpace(asString(req["modelId"]))
+	if rawModelID == "" {
 		writeUIJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "modelId is required"})
 		return
+	}
+	var pullArgs *cli.ParsedArgs
+	if ds, ok := req["dataset"].(bool); ok && ds {
+		pullArgs = &cli.ParsedArgs{Flags: map[string][]string{"dataset": {"true"}}}
+	}
+	cleanID, _, _ := normalizeHFTarget(rawModelID, pullArgs)
+	modelID := rawModelID
+	if cleanID != "" {
+		modelID = cleanID
 	}
 	sliceStr := strings.TrimSpace(asString(req["slice"]))
 	var slicePtr *string
 	if sliceStr != "" {
 		slicePtr = &sliceStr
 	}
+
+	// Auto-archive unindexed HF pulls when no slice is selected and an nKey is configured
+	// (unless caller explicitly set publish: false).
+	wantPublish := true
+	if pubFlag, ok := req["publish"].(bool); ok {
+		wantPublish = pubFlag
+	}
+	sk, _ := u.loadSecretKey()
+	encodedNsec := ""
+	if wantPublish && sliceStr == "" && len(sk) == 32 {
+		encodedNsec, _ = nostr.EncodeSecretKey(sk)
+	}
+	autoPublish := encodedNsec != ""
+
 	cfg := u.loadUIPledgeConfig()
 	dest := filepath.Join(cfg.Dir, safeModelFolder(modelID))
 	jobID := u.pushJob("pull", modelID, slicePtr, "Pulling into "+dest)
@@ -1975,7 +2119,8 @@ func (u *uiState) handlePull(w http.ResponseWriter, r *http.Request) {
 		if cfg.DownloadLimitBytes != nil {
 			dl = *cfg.DownloadLimitBytes
 		}
-		code, derr := runDownloadCoreWithOpts(modelID, dest, relays, "", nil, true, nil, false, downloadRunOpts{
+		var archivedSeeded bool
+		code, derr := runDownloadCoreWithOpts(rawModelID, dest, relays, "", nil, true, nil, false, downloadRunOpts{
 			EngineOpts: bt.EngineOptions{
 				ListenPort:    cfg.BtPort,
 				UploadLimit:   cfg.UploadLimitBytes,
@@ -1985,17 +2130,62 @@ func (u *uiState) handlePull(w http.ResponseWriter, r *http.Request) {
 			MetadataTimeout: 15 * time.Second,
 			StallTimeout:    60 * time.Second,
 			Slice:           sliceStr,
+			Args:            pullArgs,
+			Publish:         autoPublish,
+			Nsec:            encodedNsec,
+			OnPublished: func(tor *bt.Torrent, torrentPath, stageDir string, totalSize int64) {
+				u.upsertPublishedPersisted(persistedPublishedModel{
+					ModelID:     modelID,
+					InfoHash:    tor.InfoHashV1,
+					TorrentPath: torrentPath,
+					StageDir:    stageDir,
+					TotalSize:   totalSize,
+				})
+				if u.proxy != nil {
+					u.proxy.InvalidateCatalog()
+				}
+				u.statsMu.Lock()
+				u.statsAt = time.Time{}
+				u.statsMu.Unlock()
+				eng, eerr := u.sharedSeedEngine(cfg)
+				if eerr != nil {
+					return
+				}
+				trackers := append([]string(nil), defaultTrackers...)
+				sess, serr := eng.Seed(context.Background(), tor.TorrentBytes, stageDir, trackers, false)
+				if serr != nil || !sess.Complete() {
+					if sess != nil {
+						sess.Stop()
+					}
+					return
+				}
+				u.mu.Lock()
+				u.publishedSeeds = append(u.publishedSeeds, sess)
+				u.mu.Unlock()
+				u.liveSeedingSwarms.Add(1)
+				archivedSeeded = true
+				shortIH := tor.InfoHashV1
+				if len(shortIH) > 12 {
+					shortIH = shortIH[:12]
+				}
+				u.updateJob(jobID, "seeding", fmt.Sprintf("Archived from HF & seeding %s (%s)", modelID, shortIH))
+			},
 		}, io.Discard)
 		if derr != nil {
 			u.updateJob(jobID, "error", derr.Error())
 		} else if code != 0 {
 			u.updateJob(jobID, "error", fmt.Sprintf("Exited with status %d", code))
-		} else {
+		} else if !archivedSeeded {
 			u.updateJob(jobID, "completed", "SHA-256 verified at "+dest)
 		}
 	}()
 
-	writeUIJSON(w, r, http.StatusOK, map[string]any{"ok": true, "jobId": jobID, "modelId": modelID})
+	writeUIJSON(w, r, http.StatusOK, map[string]any{
+		"ok":          true,
+		"jobId":       jobID,
+		"modelId":     modelID,
+		"autoArchive": autoPublish,
+	})
 }
 
 func (u *uiState) handleRun(w http.ResponseWriter, r *http.Request) {

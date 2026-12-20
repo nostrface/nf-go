@@ -16,6 +16,7 @@ import (
 	"github.com/nostrface/nf-go/internal/bt"
 	"github.com/nostrface/nf-go/internal/cli"
 	"github.com/nostrface/nf-go/internal/download"
+	hfgo "github.com/nostrface/nf-go/internal/hf"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
 
@@ -410,17 +411,52 @@ type seedOutputNoMatch struct {
 
 func runSeed(a *cli.ParsedArgs) (int, error) {
 	dir := a.Positional[0]
-	modelID := cli.Flag(a, "id")
+	rawID := cli.Flag(a, "id")
+	cleanID, repoType, _ := normalizeHFTarget(rawID, a)
+	modelID := rawID
+	if cleanID != "" {
+		modelID = cleanID
+	}
 	relays := resolveRelays(a)
 
 	p, _, err := resolveModelEvent(relays, modelID, cli.Flag(a, "revision"), trustedAuthors(a))
-	if err != nil {
+	if err != nil && !cli.HasFlag(a, "publish") {
 		return 0, err
 	}
 	if p == nil {
-		// seed.ts:167 — compact JSON.stringify + exit 1
-		_ = writeJSONCompact(os.Stdout, jsonError{OK: false, Error: "no kind-2003 event found for " + modelID})
-		return 1, nil
+		if cli.HasFlag(a, "publish") {
+			absDir, aerr := filepath.Abs(dir)
+			if aerr != nil {
+				absDir = dir
+			}
+			var hfImp *hfgo.Import
+			if !isUpstreamDisabled(a) {
+				hfImp, _ = fetchHFUpstreamRepo(rawID, cli.Flag(a, "revision"), false, a)
+			}
+			if hfImp == nil {
+				hfImp = &hfgo.Import{ModelID: modelID, Title: modelID, Type: repoType}
+			}
+			_, ev, _, perr := packAndOptionallyPublishHFDir(
+				absDir,
+				hfImp,
+				relays,
+				cli.FlagAll(a, "tracker"),
+				cli.HasFlag(a, "no-default-trackers"),
+				true,
+				cli.Flag(a, "nsec"),
+			)
+			if perr != nil {
+				return 0, perr
+			}
+			p, err = nostr.ParseModelEvent(ev)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			// seed.ts:167 — compact JSON.stringify + exit 1
+			_ = writeJSONCompact(os.Stdout, jsonError{OK: false, Error: "no kind-2003 event found for " + modelID})
+			return 1, nil
+		}
 	}
 	if v1InfoHash(p.InfoHashHex) == "" {
 		_ = writeJSONCompact(os.Stdout, jsonError{OK: false, Error: "event has no v1 infohash (x); cannot seed with the v1 engine"})

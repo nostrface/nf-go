@@ -83,8 +83,8 @@ func runServeWithMode(a *cli.ParsedArgs, uiEnabled, openBrowser bool) (int, erro
 		P2P:              !cli.HasFlag(a, "no-p2p"),
 		PeerTimeout:      peerTimeout,
 		StallTimeout:     stallTimeout,
-		UpstreamFallback: !cli.HasFlag(a, "no-upstream"),
-		UpstreamBase:     cli.Flag(a, "upstream"),
+		UpstreamFallback: !isUpstreamDisabled(a),
+		UpstreamBase:     resolveUpstreamEndpoint(a),
 		EngineOptions:    engOpts,
 		Log:              os.Stderr,
 	}
