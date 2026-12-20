@@ -555,10 +555,10 @@ func runTorznabCase(t *testing.T, env map[string]string, extraArgs, wantRelays [
 
 func TestValidInvocationContract(t *testing.T) {
 	// search against a fake relay that returns EOSE with no events yields
-	// the deterministic empty result set.
+	// the deterministic empty result set when upstream HF fallback is disabled.
 	t.Run("search against fake relay returns empty result set", func(t *testing.T) {
 		relay := startFakeRelay(t)
-		r := run(t, nil, "search", "some model", "--relay", relay)
+		r := run(t, nil, "search", "some model", "--relay", relay, "--no-upstream")
 		if r.exitCode != 0 {
 			t.Fatalf("search: exit code = %d, want 0 (stderr=%q)", r.exitCode, r.stderr)
 		}
