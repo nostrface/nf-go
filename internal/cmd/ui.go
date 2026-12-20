@@ -557,11 +557,8 @@ func (u *uiState) loadStatsDiskCache() ([]map[string]any, uiStatsCacheMeta) {
 	}
 	var items []map[string]any
 	if rawData, err := os.ReadFile(dataPath); err == nil {
-		var doc struct {
-			Archives []map[string]any `json:"archives"`
-		}
-		if json.Unmarshal(rawData, &doc) == nil {
-			items = doc.Archives
+		if parsed, err := parseCatalogPayloadToArchiveMaps(rawData); err == nil {
+			items = parsed
 		}
 	}
 	return items, meta
@@ -648,52 +645,58 @@ func (u *uiState) fetchStatsArchives(ctx context.Context, force bool) []map[stri
 		etagHdr = meta.ETag
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.statsURL, nil)
-	if err != nil {
-		return fallback
+	candidates := []string{u.statsURL}
+	if u.statsURL == pledgeDefaultStatsURL {
+		candidates = []string{pledgeDefaultCatalogIndexURL, pledgeDefaultStatsURL}
 	}
-	req.Header.Set("User-Agent", "nostrface-nf-go/"+cli.Version)
-	req.Header.Set("Accept", "application/json")
-	if etagHdr != "" {
-		req.Header.Set("If-None-Match", etagHdr)
-	}
-	resp, err := u.httpClient.Do(req)
-	if err != nil {
-		return fallback
-	}
-	defer resp.Body.Close()
-
-	respETag := resp.Header.Get("ETag")
-	if resp.StatusCode == http.StatusNotModified {
-		if respETag == "" {
-			respETag = meta.ETag
+	for _, targetURL := range candidates {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			continue
 		}
-		u.saveStatsMeta(respETag, now)
+		req.Header.Set("User-Agent", "nostrface-nf-go/"+cli.Version)
+		req.Header.Set("Accept", "application/json")
+		if etagHdr != "" {
+			req.Header.Set("If-None-Match", etagHdr)
+		}
+		resp, err := u.httpClient.Do(req)
+		if err != nil {
+			continue
+		}
+		respETag := resp.Header.Get("ETag")
+		if resp.StatusCode == http.StatusNotModified {
+			resp.Body.Close()
+			if respETag == "" {
+				respETag = meta.ETag
+			}
+			u.saveStatsMeta(respETag, now)
+			u.statsMu.Lock()
+			u.statsItems = fallback
+			u.statsAt = time.Now()
+			u.statsMu.Unlock()
+			return fallback
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			continue
+		}
+		rawBody, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+		items, err := parseCatalogPayloadToArchiveMaps(rawBody)
+		if err != nil || len(items) == 0 {
+			continue
+		}
+		u.saveStatsDiskCache(rawBody, respETag, now)
 		u.statsMu.Lock()
-		u.statsItems = fallback
+		u.statsItems = items
 		u.statsAt = time.Now()
 		u.statsMu.Unlock()
-		return fallback
+		return items
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fallback
-	}
-	rawBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fallback
-	}
-	var parsed struct {
-		Archives []map[string]any `json:"archives"`
-	}
-	if err := json.Unmarshal(rawBody, &parsed); err != nil {
-		return fallback
-	}
-	u.saveStatsDiskCache(rawBody, respETag, now)
-	u.statsMu.Lock()
-	u.statsItems = parsed.Archives
-	u.statsAt = time.Now()
-	u.statsMu.Unlock()
-	return parsed.Archives
+	return fallback
 }
 
 func asInt64(v any) int64 {

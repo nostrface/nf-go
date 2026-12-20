@@ -44,8 +44,9 @@ import (
 func init() { cli.Hooks["pledge"] = runPledge }
 
 const (
-	pledgeDefaultStatsURL      = "https://nostrface.co/api/stats.json"
-	pledgeDefaultDiskBytes     = int64(50) * 1024 * 1024 * 1024 // 50 GiB
+	pledgeDefaultStatsURL        = "https://nostrface.co/api/stats.json"
+	pledgeDefaultCatalogIndexURL = "https://nostrface.co/api/catalog-index.json"
+	pledgeDefaultDiskBytes       = int64(50) * 1024 * 1024 * 1024 // 50 GiB
 	pledgeDefaultUploadBytes   = int64(5) * 1024 * 1024         // 5 MiB/s
 	pledgeDefaultBtPort        = 51413
 	pledgeDefaultMaxConns      = 40
@@ -259,33 +260,217 @@ func lessArchive(a, b statsArchiveEntry) bool {
 	return a.TotalSize < b.TotalSize
 }
 
-func fetchStatsArchives(statsURL string) ([]statsArchiveEntry, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
-	req, err := http.NewRequest("GET", statsURL, nil)
-	if err != nil {
+// parseCatalogPayloadToArchiveMaps decodes either compact v2 (/catalog-index.json)
+// or legacy v1 (/stats.json) catalog JSON into canonical archive maps.
+func parseCatalogPayloadToArchiveMaps(raw []byte) ([]map[string]any, error) {
+	var env struct {
+		V           int              `json:"v"`
+		Pubkeys     []string         `json:"pubkeys"`
+		Rows        [][]any          `json:"rows"`
+		Archives    []map[string]any `json:"archives"`
+		TopArchives []map[string]any `json:"topArchives"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, err
 	}
-	req.Header.Set("accept", "application/json")
-	req.Header.Set("user-agent", "nostrface-cli/0.2")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	if env.V == 2 && env.Rows != nil {
+		out := make([]map[string]any, 0, len(env.Rows))
+		for _, r := range env.Rows {
+			if len(r) < 25 {
+				continue
+			}
+			modelID, _ := r[0].(string)
+			infoHashHex, _ := r[3].(string)
+			if modelID == "" || infoHashHex == "" {
+				continue
+			}
+			title, _ := r[1].(string)
+			if title == "" {
+				title = modelID
+			}
+			typ := "model"
+			if asJSONInt64(r[2]) == 1 {
+				typ = "dataset"
+			}
+			var upstream any
+			switch u := r[14].(type) {
+			case float64:
+				if int(u) == 0 {
+					if typ == "dataset" {
+						upstream = "https://huggingface.co/datasets/" + modelID
+					} else {
+						upstream = "https://huggingface.co/" + modelID
+					}
+				}
+			case string:
+				upstream = u
+			}
+			pkIdx := int(asJSONInt64(r[15]))
+			var pubkey any
+			if pkIdx >= 0 && pkIdx < len(env.Pubkeys) {
+				pubkey = env.Pubkeys[pkIdx]
+			}
+			hpkIdx := int(asJSONInt64(r[23]))
+			var healthPubkey any
+			if hpkIdx >= 0 && hpkIdx < len(env.Pubkeys) {
+				healthPubkey = env.Pubkeys[hpkIdx]
+			}
+			formats := r[7]
+			if formats == nil {
+				formats = []any{}
+			}
+			m := map[string]any{
+				"modelId":         modelID,
+				"title":           title,
+				"type":            typ,
+				"infoHashHex":     infoHashHex,
+				"infoHashV2":      r[4],
+				"oapContentId":    r[5],
+				"totalSize":       asJSONInt64(r[6]),
+				"formats":         formats,
+				"license":         r[8],
+				"architecture":    r[9],
+				"quantization":    r[10],
+				"params":          r[11],
+				"baseModel":       r[12],
+				"revision":        r[13],
+				"upstream":        upstream,
+				"hashesPublished": asJSONInt64(r[16]) == 1,
+				"filesCount":      asJSONInt64(r[17]),
+				"seeders":         asJSONInt64(r[19]),
+				"leechers":        asJSONInt64(r[20]),
+				"completed":       r[21],
+				"scrapedAt":       r[22],
+				"healthPubkey":    healthPubkey,
+				"createdAt":       asJSONInt64(r[24]),
+			}
+			if pubkey != nil {
+				m["pubkey"] = pubkey
+			}
+			if cids, ok := r[18].([]any); ok && len(cids) > 0 {
+				m["ipfsCids"] = cids
+			}
+			out = append(out, m)
+		}
+		return out, nil
 	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d fetching %s", res.StatusCode, statsURL)
+	if len(env.Archives) > 0 {
+		return env.Archives, nil
 	}
-	var body struct {
+	return env.TopArchives, nil
+}
+
+func asJSONInt64(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return i
+	default:
+		return 0
+	}
+}
+
+func parseStatsArchivesBytes(raw []byte) ([]statsArchiveEntry, error) {
+	var env struct {
+		V           int                 `json:"v"`
+		Rows        [][]any             `json:"rows"`
 		Archives    []statsArchiveEntry `json:"archives"`
 		TopArchives []statsArchiveEntry `json:"topArchives"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, err
 	}
-	if len(body.Archives) > 0 {
-		return body.Archives, nil
+	if env.V == 2 && env.Rows != nil {
+		out := make([]statsArchiveEntry, 0, len(env.Rows))
+		for _, r := range env.Rows {
+			if len(r) < 21 {
+				continue
+			}
+			modelID, _ := r[0].(string)
+			infoHashHex, _ := r[3].(string)
+			if modelID == "" || infoHashHex == "" {
+				continue
+			}
+			title, _ := r[1].(string)
+			if title == "" {
+				title = modelID
+			}
+			typ := "model"
+			if asJSONInt64(r[2]) == 1 {
+				typ = "dataset"
+			}
+			hp := asJSONInt64(r[16]) == 1
+			var rev *string
+			if s, ok := r[13].(string); ok && s != "" {
+				sCopy := s
+				rev = &sCopy
+			}
+			out = append(out, statsArchiveEntry{
+				ModelID:         modelID,
+				Title:           title,
+				Type:            typ,
+				InfoHashHex:     infoHashHex,
+				TotalSize:       asJSONInt64(r[6]),
+				Seeders:         int(asJSONInt64(r[19])),
+				Leechers:        int(asJSONInt64(r[20])),
+				HashesPublished: &hp,
+				Revision:        rev,
+			})
+		}
+		return out, nil
 	}
-	return body.TopArchives, nil
+	if len(env.Archives) > 0 {
+		return env.Archives, nil
+	}
+	return env.TopArchives, nil
+}
+
+func fetchStatsArchives(statsURL string) ([]statsArchiveEntry, error) {
+	candidates := []string{statsURL}
+	if statsURL == pledgeDefaultStatsURL {
+		candidates = []string{pledgeDefaultCatalogIndexURL, pledgeDefaultStatsURL}
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	var lastErr error
+	for i, u := range candidates {
+		req, err := http.NewRequest("GET", u, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("accept", "application/json")
+		req.Header.Set("user-agent", "nostrface-cli/0.2")
+		res, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		raw, readErr := io.ReadAll(res.Body)
+		res.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			lastErr = fmt.Errorf("HTTP %d fetching %s", res.StatusCode, u)
+			continue
+		}
+		entries, parseErr := parseStatsArchivesBytes(raw)
+		if parseErr != nil {
+			lastErr = parseErr
+			continue
+		}
+		if len(entries) > 0 || i == len(candidates)-1 {
+			return entries, nil
+		}
+	}
+	return nil, lastErr
 }
 
 func resolveNfBinary() string {

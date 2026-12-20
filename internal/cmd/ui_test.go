@@ -451,3 +451,59 @@ func TestUIPersistedStateRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected persisted UI state: %+v", st)
 	}
 }
+
+func TestCompactCatalogIndexV2ParsingAndFallback(t *testing.T) {
+	pk := strings.Repeat("a", 64)
+	compactJSON := `{"v":2,"generatedAt":1770000000,"pubkeys":["` + pk + `"],"rows":[["deepseek-ai/DeepSeek-V4.1-Flash-1214",null,0,"` + strings.Repeat("1", 40) + `",null,null,1073741824,["safetensors"],"mit","deepseek_v3","fp8","763B",null,"main",0,0,1,128,["bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"],2,14,50,1769999900,0,1769990000]]}`
+
+	entries, err := parseStatsArchivesBytes([]byte(compactJSON))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 parsed pledge entry, got len=%d err=%v", len(entries), err)
+	}
+	if entries[0].ModelID != "deepseek-ai/DeepSeek-V4.1-Flash-1214" || entries[0].Seeders != 2 || entries[0].Leechers != 14 {
+		t.Fatalf("unexpected entry: %+v", entries[0])
+	}
+
+	var requested []string
+	ui, srv, _ := newTestUIAndProxy(t, func(ctx context.Context) ([]*nostr.ParsedModelEvent, error) {
+		return nil, nil
+	})
+	ui.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requested = append(requested, req.URL.String())
+			if req.URL.String() == pledgeDefaultCatalogIndexURL {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/json")
+				hdr.Set("ETag", `"etag-v2"`)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader(compactJSON)),
+				}, nil
+			}
+			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+
+	cat := doUIReq(t, srv, http.MethodGet, "/api/local/catalog", "", nil, nil)
+	if cat.Code != http.StatusOK {
+		t.Fatalf("catalog failed: %d", cat.Code)
+	}
+	body := decodeBodyMap(t, cat)
+	if asInt64(body["count"]) != 1 {
+		t.Fatalf("expected count=1 from compact v2 catalog, got %+v", body)
+	}
+	if len(requested) != 1 || requested[0] != pledgeDefaultCatalogIndexURL {
+		t.Fatalf("expected first request to %s, got %v", pledgeDefaultCatalogIndexURL, requested)
+	}
+
+	// Verify disk cache reloads compact v2 cleanly after clearing in-memory cache
+	ui.statsMu.Lock()
+	ui.statsItems = nil
+	ui.statsAt = time.Time{}
+	ui.statsMu.Unlock()
+	diskItems := ui.loadStatsArchivesLocalOnly()
+	if len(diskItems) != 1 || asString(diskItems[0]["modelId"]) != "deepseek-ai/DeepSeek-V4.1-Flash-1214" || asInt64(diskItems[0]["filesCount"]) != 128 {
+		t.Fatalf("expected compact v2 disk cache reload, got %+v", diskItems)
+	}
+}
