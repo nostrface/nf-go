@@ -93,6 +93,13 @@ func TestMainValidationErrors(t *testing.T) {
 		{"torznab bad port", []string{"torznab", "--relay", "ws://a", "--port", "0"}, "torznab: --port must be an integer 1-65535"},
 		{"serve bad port", []string{"serve", "--relay", "ws://a", "--port", "-1"}, "serve: --port must be an integer 0-65535"},
 		{"serve port too high", []string{"hf-proxy", "--relay", "ws://a", "--port", "70000"}, "serve: --port must be an integer 0-65535"},
+		{"patch missing sub", []string{"patch"}, "patch: usage: nf patch <inspect|list|publish|export|apply> ..."},
+		{"patch unknown sub", []string{"patch", "bogus"}, "patch: usage: nf patch <inspect|list|publish|export|apply> ..."},
+		{"patch inspect missing target", []string{"patch", "inspect"}, "patch inspect: usage: nf patch inspect <file.safetensors|file.zlib|event-id>"},
+		{"patch list bad limit", []string{"patch", "list", "--limit", "0"}, "patch list: --limit must be a positive integer"},
+		{"patch publish missing base", []string{"patch", "publish", "p.safetensors"}, "patch publish: usage: nf patch publish <file.safetensors|file.zlib> --base <org/model> [--title T] [--summary S] [--relays ...] [--nsec ...]"},
+		{"patch export missing out", []string{"patch", "export", "abcd"}, "patch export: usage: nf patch export <event-id> --out <patch.safetensors> [--zlib]"},
+		{"patch apply missing model", []string{"patch", "apply", "p.safetensors"}, "patch apply: usage: nf patch apply <file|event-id> --model <model.safetensors|dir> [--out patched.safetensors] [--dry-run]"},
 	}
 	withEnv(t, map[string]string{})
 	for _, c := range cases {
@@ -148,6 +155,11 @@ func TestMainStubNotImplemented(t *testing.T) {
 		{"serve", "--relay", "ws://a"},
 		{"hf-proxy", "--relay", "ws://a", "--port", "0"},
 		{"publish", "dir", "--nsec", "nsec1x"},
+		{"patch", "inspect", "p.safetensors"},
+		{"patch", "list"},
+		{"patch", "publish", "p.safetensors", "--base", "org/model"},
+		{"patch", "export", "abcd", "--out", "p.safetensors", "--zlib"},
+		{"patch", "apply", "p.safetensors", "--model", "model.safetensors"},
 	} {
 		_, err, _, _ := runMain(t, argv...)
 		if !errors.Is(err, ErrNotImplemented) {

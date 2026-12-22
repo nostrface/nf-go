@@ -43,6 +43,7 @@ var defaultBooleanFlags = map[string]bool{
 	"ui":                  true,
 	"no-open":             true,
 	"hf":                  true,
+	"zlib":                true,
 	"help":                true,
 }
 

@@ -27,6 +27,7 @@ var USAGE = strings.Join([]string{
 	"  nf scrape <org/name> | --all [--tracker url]... [--no-default-trackers] [--timeout 8s] [--publish --nsec nsec1...]",
 	"  nf hf-import <org/name> [--dataset] [--revision rev] [--out dir]",
 	"  nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
+	"  nf patch <inspect|list|publish|export|apply> [file|eventId] [--base org/model] [--title T] [--model path] [--out path] [--zlib] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
 	"  nf publish <dir> --from-hf <org/name> [--dataset] [meta flags]   (HF prefill + revision pin + flat webseed)",
 	"  nf comment <modelId> --content ... [--relay ws://a | --relays a,b]",
 	"  nf seed-status <modelId> [--slice s00]... [--seeding | --no-seeding] [--relay ws://a | --relays a,b]",
@@ -336,6 +337,10 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		if err := validateEngineOptions(args); err != nil {
 			return 0, err
 		}
+	case "patch":
+		if err := validatePatch(args); err != nil {
+			return 0, err
+		}
 	default:
 		fmt.Fprint(stderr, USAGE+"\n")
 		return 1, nil
@@ -408,6 +413,62 @@ func validatePublish(args *ParsedArgs) error {
 	}
 	if _, err := validSeeders(Flag(args, "leechers")); err != nil {
 		return errors.New("publish: --leechers must be a non-negative integer")
+	}
+	return nil
+}
+
+func validatePatch(args *ParsedArgs) error {
+	sub := ""
+	if len(args.Positional) > 0 {
+		sub = args.Positional[0]
+	}
+	switch sub {
+	case "inspect":
+		if len(args.Positional) < 2 || strings.TrimSpace(args.Positional[1]) == "" {
+			return errors.New("patch inspect: usage: nf patch inspect <file.safetensors|file.zlib|event-id>")
+		}
+	case "list":
+		if _, err := validLimit(Flag(args, "limit")); err != nil {
+			return errors.New("patch list: --limit must be a positive integer")
+		}
+	case "publish":
+		file := ""
+		if len(args.Positional) > 1 {
+			file = args.Positional[1]
+		}
+		base := Flag(args, "base")
+		if base == "" {
+			base = Flag(args, "id")
+		}
+		if file == "" || base == "" {
+			return errors.New("patch publish: usage: nf patch publish <file.safetensors|file.zlib> --base <org/model> [--title T] [--summary S] [--relays ...] [--nsec ...]")
+		}
+	case "export":
+		eventID := ""
+		if len(args.Positional) > 1 {
+			eventID = args.Positional[1]
+		}
+		outPath := Flag(args, "out")
+		if outPath == "" {
+			outPath = Flag(args, "o")
+		}
+		if eventID == "" || outPath == "" {
+			return errors.New("patch export: usage: nf patch export <event-id> --out <patch.safetensors> [--zlib]")
+		}
+	case "apply":
+		target := ""
+		if len(args.Positional) > 1 {
+			target = args.Positional[1]
+		}
+		modelPath := Flag(args, "model")
+		if modelPath == "" {
+			modelPath = Flag(args, "dir")
+		}
+		if target == "" || modelPath == "" {
+			return errors.New("patch apply: usage: nf patch apply <file|event-id> --model <model.safetensors|dir> [--out patched.safetensors] [--dry-run]")
+		}
+	default:
+		return errors.New("patch: usage: nf patch <inspect|list|publish|export|apply> ...")
 	}
 	return nil
 }
