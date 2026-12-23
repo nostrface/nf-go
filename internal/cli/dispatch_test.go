@@ -33,11 +33,16 @@ func TestMainNoArgsPrintsUsageExitZero(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code = %d, want 0", code)
 	}
-	if !strings.Contains(stderr, "usage (NostrFace CLI — https://nostrface.co):") {
+	if !strings.Contains(stderr, "NostrFace CLI (nf) — https://nostrface.co") {
 		t.Fatalf("stderr does not contain USAGE header: %q", stderr)
 	}
 	if out != "" {
 		t.Fatalf("stdout should be empty, got %q", out)
+	}
+	for _, line := range strings.Split(USAGE, "\n") {
+		if len([]rune(line)) > 80 {
+			t.Fatalf("USAGE line exceeds 80 columns (%d): %q", len([]rune(line)), line)
+		}
 	}
 }
 
@@ -49,8 +54,29 @@ func TestMainUnknownCommandExitOne(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
-	if !strings.Contains(stderr, "usage (NostrFace CLI") {
+	if !strings.Contains(stderr, "NostrFace CLI (nf)") {
 		t.Fatalf("USAGE not printed to stderr: %q", stderr)
+	}
+}
+
+func TestMainHelpAndPerCommandHelp(t *testing.T) {
+	for _, argv := range [][]string{{"--help"}, {"-h"}, {"help"}} {
+		code, err, out, _ := runMain(t, argv...)
+		if err != nil || code != 0 {
+			t.Fatalf("%v: code=%d err=%v", argv, code, err)
+		}
+		if !strings.Contains(out, "Download & Run:") || !strings.Contains(out, "Seed & Rescue:") {
+			t.Fatalf("%v: expected grouped USAGE, got %q", argv, out)
+		}
+	}
+	for _, argv := range [][]string{{"pledge", "--help"}, {"pledge", "-h"}, {"help", "pledge"}} {
+		code, err, out, _ := runMain(t, argv...)
+		if err != nil || code != 0 {
+			t.Fatalf("%v: code=%d err=%v", argv, code, err)
+		}
+		if !strings.Contains(out, "nf pledge —") || !strings.Contains(out, "--disk <size>") {
+			t.Fatalf("%v: expected pledge help, got %q", argv, out)
+		}
 	}
 }
 

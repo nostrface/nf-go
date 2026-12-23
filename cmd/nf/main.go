@@ -28,9 +28,9 @@ type errOut struct {
 }
 
 func main() {
-	if len(os.Args) > 1 {
+	if !cli.IsHelpInvocation(os.Args[1:]) && len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "upgrade", "update", "version", "--version", "-V", "help", "--help", "-h":
+		case "upgrade", "update", "version", "--version", "-V":
 		default:
 			update.CheckPassive(cli.Version, cli.Flavor, os.Stderr)
 		}

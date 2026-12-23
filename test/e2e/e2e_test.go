@@ -36,7 +36,7 @@ import (
 )
 
 // usageMarker is the first line of the verbatim USAGE text (internal/cli USAGE).
-const usageMarker = "usage (NostrFace CLI — https://nostrface.co):"
+const usageMarker = "NostrFace CLI (nf) — https://nostrface.co"
 
 var binPath string
 
