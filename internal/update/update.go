@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nostrface/nf-go/internal/cli"
 	_ "github.com/nostrface/nf-go/internal/netutil"
 )
 
@@ -196,7 +197,7 @@ func ResolveLatest(ctx context.Context, flavor, releasesURL string, client *http
 	// 1. Primary: edge-cached nostrface.co/api/releases
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releasesURL, nil)
 	if err == nil {
-		req.Header.Set("User-Agent", "nostrface-cli")
+		req.Header.Set("User-Agent", cli.UserAgent())
 		if res, rerr := client.Do(req); rerr == nil {
 			body, _ := io.ReadAll(io.LimitReader(res.Body, 16*1024))
 			_ = res.Body.Close()
@@ -221,7 +222,7 @@ func ResolveLatest(ctx context.Context, flavor, releasesURL string, client *http
 	if err != nil {
 		return "", err
 	}
-	greq.Header.Set("User-Agent", "nostrface-cli")
+	greq.Header.Set("User-Agent", cli.UserAgent())
 	gres, err := noRedirect.Do(greq)
 	if err != nil {
 		return "", fmt.Errorf("failed to check latest release: %w", err)
@@ -421,7 +422,7 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (*UpgradeResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "nostrface-cli")
+	req.Header.Set("User-Agent", cli.UserAgent())
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", asset, err)
@@ -480,7 +481,7 @@ func httpGetBytes(ctx context.Context, client *http.Client, rawURL string, maxBy
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "nostrface-cli")
+	req.Header.Set("User-Agent", cli.UserAgent())
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err

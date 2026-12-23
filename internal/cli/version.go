@@ -5,3 +5,8 @@ var Version = "0.5.0"
 
 // Flavor identifies the CLI implementation ("go").
 const Flavor = "go"
+
+// UserAgent returns the HTTP User-Agent identifying the Go CLI and its version.
+func UserAgent() string {
+	return "nf-go/" + Version
+}

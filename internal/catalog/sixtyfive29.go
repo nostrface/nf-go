@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nostrface/nf-go/internal/cli"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
 
@@ -242,7 +243,7 @@ func fetch6529JSON(client *http.Client, targetURL string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "nostrface-cli/0.2")
+	req.Header.Set("User-Agent", cli.UserAgent())
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

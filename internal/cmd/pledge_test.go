@@ -46,7 +46,7 @@ func TestPledgeDryRunShape(t *testing.T) {
 	isolatePledgeEnv(t)
 	dir := filepath.Join(t.TempDir(), "seeded")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("user-agent") != "nostrface-cli/0.2" {
+		if r.Header.Get("user-agent") != cli.UserAgent() {
 			w.WriteHeader(400)
 			return
 		}

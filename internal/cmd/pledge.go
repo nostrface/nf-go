@@ -445,7 +445,7 @@ func fetchStatsArchives(statsURL string) ([]statsArchiveEntry, error) {
 			continue
 		}
 		req.Header.Set("accept", "application/json")
-		req.Header.Set("user-agent", "nostrface-cli/0.2")
+		req.Header.Set("user-agent", cli.UserAgent())
 		res, err := client.Do(req)
 		if err != nil {
 			lastErr = err

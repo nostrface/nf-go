@@ -118,7 +118,7 @@ func checkUpstreamClaimReadme(verifyURL, labID string, client *http.Client) (boo
 	if err != nil {
 		return false, err
 	}
-	req.Header.Set("User-Agent", "nostrface-cli/claim")
+	req.Header.Set("User-Agent", cli.UserAgent())
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, err
