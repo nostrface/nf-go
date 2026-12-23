@@ -28,6 +28,7 @@ var USAGE = strings.Join([]string{
 	"  nf hf-import <org/name> [--dataset] [--revision rev] [--out dir]",
 	"  nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
 	"  nf patch <inspect|list|publish|export|apply> [file|eventId] [--base org/model] [--title T] [--model path] [--out path] [--zlib] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
+	"  nf claim <org> [--space <org/space>] [--key-file <path>] [--verify]   (create/load local Publisher Key & HF README snippet)",
 	"  nf publish <dir> --from-hf <org/name> [--dataset] [meta flags]   (HF prefill + revision pin + flat webseed)",
 	"  nf comment <modelId> --content ... [--relay ws://a | --relays a,b]",
 	"  nf seed-status <modelId> [--slice s00]... [--seeding | --no-seeding] [--relay ws://a | --relays a,b]",
@@ -81,6 +82,10 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 	switch cmd {
 	case "version", "upgrade", "update", "doctor":
 		// no required positional arguments
+	case "claim":
+		if len(args.Positional) == 0 {
+			return 0, errors.New("claim: usage: nf claim <org> [--space <org/space>] [--key-file <path>] [--verify]")
+		}
 	case "publish":
 		if err := validatePublish(args); err != nil {
 			return 0, err
