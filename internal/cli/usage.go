@@ -33,6 +33,7 @@ var USAGE = strings.Join([]string{
 	"Publish & Patch:",
 	"  publish <dir>          Hash, create .torrent, and publish to Nostr",
 	"  claim <org>            Create/load publisher key & HF verify snippet",
+	"  profile [options]      Set name, Lightning Zap (lud16) & Monero Xap (XMR)",
 	"  patch <subcmd>         Inspect, list, publish, export, or apply patches",
 	"  comment <model>        Post a review or comment on a model",
 	"  report <model>         Report spam, malware, or mislabeled entries",
@@ -416,6 +417,29 @@ Options:
 Examples:
   nf claim my-ai-lab
   nf claim my-ai-lab --verify`, true
+	case "profile":
+		return `nf profile — Configure Nostr identity, Lightning Zaps & Monero Xaps (NKIP-0002)
+
+Usage:
+  nf profile --show [options]
+  nf profile --name "Your Lab" --lud16 you@cake.cash --xmr 8... [options]
+
+Options:
+  --show                   Display current kind:0 & NIP-A3 (kind:10133) profile
+  --name <name>            Display name shown on /seed leaderboard & /p/<npub>
+  --about <bio>            Short bio / lab description
+  --lud16 <user@domain>    Lightning Address for NIP-57 Zaps
+  --xmr <address>          Monero mainnet address for NKIP-0002 Xaps (kind:10133)
+  --website <https://...>  Public website URL
+  --picture <https://...>  Avatar image URL (https://)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / publisher.key)
+  --key-file <path>        Override ~/.config/nostrface/publisher.key
+  --relay, --relays <url>  Nostr relay URL(s), comma-separated
+  --json                   Output JSON
+
+Examples:
+  nf profile --show
+  nf profile --name "Teske's Lab" --lud16 lab@cake.cash --xmr 89BX...`, true
 	case "patch":
 		return `nf patch — Inspect, list, publish, export, or apply weight patches
 

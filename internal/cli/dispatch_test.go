@@ -78,6 +78,15 @@ func TestMainHelpAndPerCommandHelp(t *testing.T) {
 			t.Fatalf("%v: expected pledge help, got %q", argv, out)
 		}
 	}
+	for _, argv := range [][]string{{"profile", "--help"}, {"profile", "-h"}, {"help", "profile"}} {
+		code, err, out, _ := runMain(t, argv...)
+		if err != nil || code != 0 {
+			t.Fatalf("%v: code=%d err=%v", argv, code, err)
+		}
+		if !strings.Contains(out, "nf profile —") || !strings.Contains(out, "--lud16") || !strings.Contains(out, "--xmr") {
+			t.Fatalf("%v: expected profile help, got %q", argv, out)
+		}
+	}
 }
 
 func TestMainValidationErrors(t *testing.T) {
@@ -186,6 +195,8 @@ func TestMainStubNotImplemented(t *testing.T) {
 		{"patch", "publish", "p.safetensors", "--base", "org/model"},
 		{"patch", "export", "abcd", "--out", "p.safetensors", "--zlib"},
 		{"patch", "apply", "p.safetensors", "--model", "model.safetensors"},
+		{"profile"},
+		{"profile", "--show"},
 	} {
 		_, err, _, _ := runMain(t, argv...)
 		if !errors.Is(err, ErrNotImplemented) {

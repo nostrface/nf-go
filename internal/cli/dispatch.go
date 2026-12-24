@@ -71,7 +71,7 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		cmd = "version"
 	}
 	switch cmd {
-	case "version", "upgrade", "update", "doctor":
+	case "version", "upgrade", "update", "doctor", "profile":
 		// no required positional arguments
 	case "claim":
 		if len(args.Positional) == 0 {
