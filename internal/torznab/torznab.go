@@ -110,9 +110,9 @@ func (s *Server) getItems(ctx context.Context) ([]Item, error) {
 	return items, nil
 }
 
-// ServeHTTP implements the /api endpoint.
+// ServeHTTP implements the /api and /api/torznab endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/api" {
+	if r.URL.Path != "/api" && r.URL.Path != "/api/torznab" {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"ok":    false,
 			"error": "not found; try /api?t=caps",
@@ -291,6 +291,7 @@ func BuildSearchXML(items []Item) string {
 	feed := rssFeed{
 		XMLName:   xml.Name{Local: "rss"},
 		Version:   "2.0",
+		TorznabNS: "http://torznab.com/schemas/2015/feed",
 		AttrNS:    "http://www.newznab.com/DTD/2010/feeds/attributes/",
 		Channel:   rssChannel{Title: "NostrFace", Description: "Nostr-native open-weight model index (NIP-35 kind 2003)"},
 	}
@@ -309,13 +310,17 @@ func BuildSearchXML(items []Item) string {
 			},
 			Category: rssCategory{XBTID: TorznabCategory, Name: "AI Models"},
 		}
-		item.Attrs = append(item.Attrs, rssAttr{Name: "infohash", Value: it.InfoHash})
-		item.Attrs = append(item.Attrs, rssAttr{Name: "modelId", Value: it.ModelID})
+		addAttr := func(k, v string) {
+			item.TorznabAttrs = append(item.TorznabAttrs, rssTorznabAttr{Name: k, Value: v})
+			item.Attrs = append(item.Attrs, rssAttr{Name: k, Value: v})
+		}
+		addAttr("infohash", it.InfoHash)
+		addAttr("modelId", it.ModelID)
 		if it.License != "" {
-			item.Attrs = append(item.Attrs, rssAttr{Name: "license", Value: it.License})
+			addAttr("license", it.License)
 		}
 		if it.Sha256 != "" {
-			item.Attrs = append(item.Attrs, rssAttr{Name: "sha256", Value: it.Sha256})
+			addAttr("sha256", it.Sha256)
 		}
 		feed.Channel.Items = append(feed.Channel.Items, item)
 	}
@@ -323,10 +328,11 @@ func BuildSearchXML(items []Item) string {
 }
 
 type rssFeed struct {
-	XMLName xml.Name   `xml:"rss"`
-	Version  string    `xml:"version,attr"`
-	AttrNS   string    `xml:"xmlns:attr,attr"`
-	Channel  rssChannel `xml:"channel"`
+	XMLName   xml.Name   `xml:"rss"`
+	Version   string     `xml:"version,attr"`
+	TorznabNS string     `xml:"xmlns:torznab,attr"`
+	AttrNS    string     `xml:"xmlns:attr,attr"`
+	Channel   rssChannel `xml:"channel"`
 }
 
 type rssChannel struct {
@@ -336,15 +342,21 @@ type rssChannel struct {
 }
 
 type rssItem struct {
-	Title     string        `xml:"title"`
-	GUID      rssGUID       `xml:"guid"`
-	Link      string        `xml:"link"`
-	Comments  string        `xml:"comments"`
-	PubDate   string        `xml:"pubDate"`
-	Size      int64         `xml:"size"`
-	Enclosure rssEnclosure  `xml:"enclosure"`
-	Category  rssCategory   `xml:"category"`
-	Attrs     []rssAttr    `xml:"attr"`
+	Title        string           `xml:"title"`
+	GUID         rssGUID          `xml:"guid"`
+	Link         string           `xml:"link"`
+	Comments     string           `xml:"comments"`
+	PubDate      string           `xml:"pubDate"`
+	Size         int64            `xml:"size"`
+	Enclosure    rssEnclosure     `xml:"enclosure"`
+	Category     rssCategory      `xml:"category"`
+	TorznabAttrs []rssTorznabAttr `xml:"torznab:attr"`
+	Attrs        []rssAttr        `xml:"attr"`
+}
+
+type rssTorznabAttr struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:"value,attr"`
 }
 
 type rssGUID struct {

@@ -27,8 +27,17 @@ type errOut struct {
 	Error string `json:"error"`
 }
 
+func hasProxyArg(args []string) bool {
+	for _, a := range args {
+		if a == "--nostr-proxy" || (len(a) > 14 && a[:14] == "--nostr-proxy=") {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
-	if !cli.IsHelpInvocation(os.Args[1:]) && len(os.Args) > 1 {
+	if !cli.IsHelpInvocation(os.Args[1:]) && !hasProxyArg(os.Args[1:]) && len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "upgrade", "update", "version", "--version", "-V":
 		default:

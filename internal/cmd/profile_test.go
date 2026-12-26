@@ -86,6 +86,24 @@ func TestIsValidMoneroAddressShape(t *testing.T) {
 	}
 }
 
+func TestIsValidMoneroAddressChecksum(t *testing.T) {
+	const validStd95 = "43inkCWJ83EAmHxX8AxdozHUs8J3p9VnLQCSJ4rwHWtkWv1TLuRsscpddYRdxcioic1MtiqRqdP8x85TtcMWHtuiAGgCKKu"
+	const validInt106 = "4DTfjsYiHyFAw2qWoDNok1Hec1HirZfiMQNBB4XyhgpmX5kLLaUJ3YqddadcpqeNP71Xdbq6t3Z4y8FCmc2Yi4qjExmwNxBtvp5EvFVSon"
+
+	for _, addr := range []string{testValidMoneroSubaddress, validStd95, validInt106} {
+		if !isValidMoneroAddress(addr) {
+			t.Fatalf("isValidMoneroAddress(%q) = false, want true", addr)
+		}
+	}
+	corrupted := testValidMoneroSubaddress[:len(testValidMoneroSubaddress)-1] + "v"
+	if !isValidMoneroAddressShape(corrupted) {
+		t.Fatalf("expected corrupted address to pass shape check")
+	}
+	if isValidMoneroAddress(corrupted) {
+		t.Fatalf("expected corrupted Keccak-256 checksum to be rejected")
+	}
+}
+
 func TestMergeKind0Metadata(t *testing.T) {
 	existing := `{"name":"Old Name","nip05":"lab@example.com","banner":"https://example.com/b.png","custom_field":42}`
 	name := "New Lab"

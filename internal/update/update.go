@@ -236,9 +236,14 @@ func ResolveLatest(ctx context.Context, flavor, releasesURL string, client *http
 	return "", fmt.Errorf("unable to determine latest release tag for %s", repoForFlavor(flavor))
 }
 
+func hasNostrProxyEnv() bool {
+	return strings.TrimSpace(os.Getenv("NF_NOSTR_PROXY")) != ""
+}
+
 // CheckPassive reads the local 24h cache and prints a 1-line notice to stderr
 // if a newer version is known. If the cache is stale, it kicks off a detached
 // background refresh that never delays command execution or process exit.
+// Outbound background phone-home is suppressed whenever NF_NOSTR_PROXY is active.
 func CheckPassive(currentVersion, flavor string, stderr io.Writer) {
 	if DisabledByEnv() || currentVersion == "" || currentVersion == "dev" {
 		return
@@ -254,6 +259,9 @@ func CheckPassive(currentVersion, flavor string, stderr io.Writer) {
 		if now-cached.CheckedAt < int64(CheckInterval.Seconds()) {
 			return
 		}
+	}
+	if hasNostrProxyEnv() {
+		return
 	}
 
 	go func() {

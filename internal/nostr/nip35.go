@@ -158,6 +158,7 @@ type ModelPublishInput struct {
 	Architecture         string
 	Quantization         string
 	Params               string
+	BaseModel            string
 	Files                []ModelFile
 	WebSeeds             []string // BEP-19 web seeds (`["webseed", url]`)
 	FlatWebSeeds         []string // flat web seeds (`["webseed", url, "flat"]`)
@@ -262,6 +263,9 @@ func BuildModelTags(input ModelPublishInput) ([][]string, error) {
 	if input.Params != "" {
 		tags = append(tags, []string{"params", input.Params})
 	}
+	if input.BaseModel != "" {
+		tags = append(tags, []string{"base_model", input.BaseModel})
+	}
 	for _, f := range input.Files {
 		ft := []string{"file", f.Name, strconv.FormatInt(f.Size, 10)}
 		if f.PiecesRoot != "" {
@@ -361,6 +365,7 @@ type ParsedModelEvent struct {
 	Architecture        string
 	Quantization        string
 	Params              string
+	BaseModel           string
 	Files               []ParsedModelFile
 	WebSeeds            []string // every web seed URL (flat and BEP-19), in tag order
 	WebSeedEntries      []WebSeed
@@ -407,8 +412,47 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 	if title == "" {
 		title = first("t")
 	}
+	var ofType, ofRepoID, ofSubset, ofRevision string
+	if ofTags := byTag("openface_repo"); len(ofTags) > 0 {
+		t := ofTags[0]
+		ofType = strings.ToLower(strings.TrimSpace(tagAt(t, 1)))
+		ofRepoID = strings.TrimSpace(tagAt(t, 2))
+		ofSubset = strings.TrimSpace(tagAt(t, 3))
+		ofRevision = strings.TrimSpace(tagAt(t, 4))
+	}
 	modelID := first("d")
+	if ofRepoID != "" {
+		if ofSubset != "" {
+			modelID = ofRepoID + "--" + ofSubset
+		} else {
+			modelID = ofRepoID
+		}
+	}
+
+	var infoHashV2 string
+	var oapContentID string
+	for _, t := range byTag("i") {
+		v := strings.ToLower(tagAt(t, 1))
+		if infoHashV2 == "" && strings.HasPrefix(v, "btmh:1220") && hex64Re2.MatchString(v[9:]) {
+			infoHashV2 = v[9:]
+		} else if oapContentID == "" && IsValidOAPContentID(v) {
+			oapContentID = v
+		}
+	}
+	if infoHashV2 == "" {
+		for _, t := range byTag("btmh") {
+			v := strings.ToLower(tagAt(t, 1))
+			if strings.HasPrefix(v, "1220") && hex64Re2.MatchString(v[4:]) {
+				infoHashV2 = v[4:]
+				break
+			}
+		}
+	}
+
 	infoHashHex := strings.ToLower(first("x"))
+	if infoHashHex == "" {
+		infoHashHex = infoHashV2
+	}
 	if title == "" || modelID == "" || infoHashHex == "" {
 		return nil, ErrInvalidModelEvent
 	}
@@ -416,7 +460,10 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		return nil, ErrInvalidModelEvent
 	}
 	revision := first("revision")
-	if revision != "" && !safeRevisionRe.MatchString(revision) {
+	if revision == "" {
+		revision = ofRevision
+	}
+	if revision != "" && (!safeRevisionRe.MatchString(revision) || revision == "." || revision == ".." || strings.Contains(revision, "..")) {
 		return nil, ErrInvalidModelEvent
 	}
 
@@ -447,6 +494,8 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		f := ParsedModelFile{Name: name, Size: size}
 		if sha, ok := sha256ByName[name]; ok {
 			f.SHA256 = sha
+		} else if inlineSha := strings.ToLower(tagAt(t, 4)); inlineSha != "" && hex64Re2.MatchString(inlineSha) {
+			f.SHA256 = inlineSha
 		}
 		pr := strings.ToLower(tagAt(t, 3))
 		if pr != "" && hex64Re2.MatchString(pr) {
@@ -455,18 +504,8 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		files = append(files, f)
 	}
 
-	var infoHashV2 string
-	var oapContentID string
-	for _, t := range byTag("i") {
-		v := strings.ToLower(tagAt(t, 1))
-		if infoHashV2 == "" && strings.HasPrefix(v, "btmh:1220") && hex64Re2.MatchString(v[9:]) {
-			infoHashV2 = v[9:]
-		} else if oapContentID == "" && IsValidOAPContentID(v) {
-			oapContentID = v
-		}
-	}
 	modelType := ModelTypeModel
-	if first("type") == "dataset" {
+	if first("type") == "dataset" || (first("type") == "" && ofType == "dataset") {
 		modelType = ModelTypeDataset
 	}
 
@@ -498,13 +537,27 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 	if claimed == oapContentID {
 		claimed = ""
 	}
+	isFlatHFResolveURL := func(u string) bool {
+		lower := strings.TrimRight(strings.ToLower(u), "/")
+		if !strings.HasPrefix(lower, "https://huggingface.co/") {
+			return false
+		}
+		rest := strings.TrimPrefix(lower, "https://huggingface.co/")
+		rest = strings.TrimPrefix(rest, "datasets/")
+		segs := strings.Split(rest, "/")
+		return len(segs) == 4 && segs[2] == "resolve" && segs[0] != "" && segs[1] != "" && segs[3] != ""
+	}
+
 	var webSeedEntries []WebSeed
 	for _, t := range byTag("webseed") {
 		url := tagAt(t, 1)
 		if url == "" {
 			continue
 		}
-		webSeedEntries = append(webSeedEntries, WebSeed{URL: url, Flat: tagAt(t, 2) == "flat"})
+		webSeedEntries = append(webSeedEntries, WebSeed{
+			URL:  url,
+			Flat: tagAt(t, 2) == "flat" || isFlatHFResolveURL(url),
+		})
 	}
 	var webSeeds []string
 	for _, w := range webSeedEntries {
@@ -566,6 +619,7 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		Architecture:        first("architecture"),
 		Quantization:        first("quantization"),
 		Params:              first("params"),
+		BaseModel:           first("base_model"),
 		Files:               files,
 		WebSeeds:            webSeeds,
 		WebSeedEntries:      webSeedEntries,

@@ -607,14 +607,14 @@ func downloadFileParallel(
 	_ = bmFile.Close()
 	_ = os.Remove(bitmapPath)
 
-	if err := os.Rename(partPath, destPath); err != nil {
-		return "", 0, err
-	}
-
 	var status string
 	if strings.EqualFold(actual, strings.ToLower(expectedSha256)) {
+		if err := os.Rename(partPath, destPath); err != nil {
+			return "", 0, err
+		}
 		status = StatusVerified
 	} else {
+		_ = os.Remove(partPath)
 		status = StatusTampered
 	}
 	if progressW != io.Discard {
@@ -755,22 +755,55 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 	if st, err := os.Stat(partPath); err == nil {
 		existing = st.Size()
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return "", 0, err
-	}
-	for k, vs := range authHeadersFor(rawURL, token) {
-		for _, v := range vs {
-			req.Header.Add(k, v)
+	if existing > 0 && opts.FileSize > 0 && existing >= opts.FileSize {
+		if existing == opts.FileSize {
+			if existingSha, hashedSz, herr := sha256FileSized(partPath); herr == nil && strings.EqualFold(existingSha, strings.ToLower(expectedSha256)) {
+				if rerr := os.Rename(partPath, destPath); rerr != nil {
+					return "", 0, rerr
+				}
+				return StatusVerified, hashedSz, nil
+			}
 		}
+		_ = os.Remove(partPath)
+		existing = 0
 	}
-	if existing > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
+
+	doStreamReq := func(offset int64) (*http.Response, error) {
+		r, rerr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		for k, vs := range authHeadersFor(rawURL, token) {
+			for _, v := range vs {
+				r.Header.Add(k, v)
+			}
+		}
+		if offset > 0 {
+			r.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		return client.Do(r)
 	}
-	res, err := client.Do(req)
+
+	res, err := doStreamReq(existing)
 	if err != nil {
 		return "", 0, err
+	}
+	if existing > 0 && res.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		_ = res.Body.Close()
+		if existingSha, hashedSz, herr := sha256FileSized(partPath); herr == nil &&
+			strings.EqualFold(existingSha, strings.ToLower(expectedSha256)) &&
+			(opts.FileSize <= 0 || hashedSz == opts.FileSize) {
+			if rerr := os.Rename(partPath, destPath); rerr != nil {
+				return "", 0, rerr
+			}
+			return StatusVerified, hashedSz, nil
+		}
+		_ = os.Remove(partPath)
+		existing = 0
+		res, err = doStreamReq(0)
+		if err != nil {
+			return "", 0, err
+		}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusPartialContent &&
@@ -867,12 +900,13 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 	}
 
 	actual := hex.EncodeToString(hash.Sum(nil))
-	if err := os.Rename(partPath, destPath); err != nil {
-		return "", 0, err
-	}
 	if strings.EqualFold(actual, strings.ToLower(expectedSha256)) {
+		if err := os.Rename(partPath, destPath); err != nil {
+			return "", 0, err
+		}
 		status = StatusVerified
 	} else {
+		_ = os.Remove(partPath)
 		status = StatusTampered
 	}
 	if progressW != io.Discard {

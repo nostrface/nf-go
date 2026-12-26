@@ -34,6 +34,7 @@ type infoOutput struct {
 	Architecture   string           `json:"architecture,omitempty"`
 	Quantization   string           `json:"quantization,omitempty"`
 	Params         string           `json:"params,omitempty"`
+	BaseModel      string           `json:"baseModel,omitempty"`
 	Type           nostr.ModelType  `json:"type"`
 	Revision       string           `json:"revision,omitempty"`
 	Upstream       string           `json:"upstream,omitempty"`
@@ -123,6 +124,7 @@ func runInfo(a *cli.ParsedArgs) (int, error) {
 		Architecture: latest.Architecture,
 		Quantization: latest.Quantization,
 		Params:       latest.Params,
+		BaseModel:    latest.BaseModel,
 		Type:         latest.Type,
 		Revision:     latest.Revision,
 		Upstream:     latest.Upstream,

@@ -27,11 +27,16 @@ func schemeOf(raw string) string {
 // BValue is a decoded bencode value: []byte | int64 | []BValue | map[string]BValue.
 type BValue any
 
+const maxScrapeBdecodeDepth = 64
+
 // Bdecode is a minimal bencode decoder; dict keys are raw byte strings.
 func Bdecode(buf []byte) (BValue, error) {
 	i := 0
-	var next func() (BValue, error)
-	next = func() (BValue, error) {
+	var next func(depth int) (BValue, error)
+	next = func(depth int) (BValue, error) {
+		if depth > maxScrapeBdecodeDepth {
+			return nil, errors.New("bdecode: maximum nesting depth exceeded")
+		}
 		if i >= len(buf) {
 			return nil, errors.New("bdecode: unexpected end")
 		}
@@ -47,7 +52,7 @@ func Bdecode(buf []byte) (BValue, error) {
 					i++
 					return m, nil
 				}
-				k, err := next()
+				k, err := next(depth + 1)
 				if err != nil {
 					return nil, err
 				}
@@ -55,7 +60,7 @@ func Bdecode(buf []byte) (BValue, error) {
 				if !ok {
 					return nil, errors.New("bdecode: non-string dict key")
 				}
-				v, err := next()
+				v, err := next(depth + 1)
 				if err != nil {
 					return nil, err
 				}
@@ -72,7 +77,7 @@ func Bdecode(buf []byte) (BValue, error) {
 					i++
 					return a, nil
 				}
-				v, err := next()
+				v, err := next(depth + 1)
 				if err != nil {
 					return nil, err
 				}
@@ -108,7 +113,7 @@ func Bdecode(buf []byte) (BValue, error) {
 			return s, nil
 		}
 	}
-	return next()
+	return next(0)
 }
 
 func indexByte(buf []byte, b byte) int {

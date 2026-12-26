@@ -34,6 +34,7 @@ type searchHit struct {
 	Architecture string          `json:"architecture,omitempty"`
 	Quantization string          `json:"quantization,omitempty"`
 	Params       string          `json:"params,omitempty"`
+	BaseModel    string          `json:"baseModel,omitempty"`
 	Type         nostr.ModelType `json:"type"`
 	Revision     string          `json:"revision,omitempty"`
 	Formats      []string        `json:"formats"`
@@ -106,6 +107,7 @@ func runSearch(a *cli.ParsedArgs) (int, error) {
 			Architecture: p.Architecture,
 			Quantization: p.Quantization,
 			Params:       p.Params,
+			BaseModel:    p.BaseModel,
 			Type:         p.Type,
 			Revision:     p.Revision,
 			Formats:      p.Formats,

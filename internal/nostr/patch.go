@@ -425,12 +425,38 @@ func ParseSafetensorsHeader(raw []byte) (*ParsedSafetensorsHeader, error) {
 			return nil, fmt.Errorf("malformed safetensors descriptor for %q", name)
 		}
 
+		var elemBytes int64
+		switch strings.ToUpper(dtype) {
+		case "BOOL", "U8", "I8", "F8_E4M3", "F8_E5M2":
+			elemBytes = 1
+		case "F16", "BF16", "I16", "U16":
+			elemBytes = 2
+		case "F32", "I32", "U32":
+			elemBytes = 4
+		case "F64", "I64", "U64":
+			elemBytes = 8
+		default:
+			return nil, fmt.Errorf("unsupported safetensors dtype %q for %q", dtype, name)
+		}
+		byteLength := offsets[1] - offsets[0]
+		elemCount := int64(1)
+		for _, dim := range shape {
+			d := int64(dim)
+			if d > 0 && elemCount > math.MaxInt64/d {
+				return nil, fmt.Errorf("safetensors shape overflow for %q", name)
+			}
+			elemCount *= d
+		}
+		if elemCount > math.MaxInt64/elemBytes || elemCount*elemBytes != byteLength {
+			return nil, fmt.Errorf("safetensors byte length mismatch for %q", name)
+		}
+
 		tensors = append(tensors, SafetensorsTensorInfo{
 			Name:        name,
-			Dtype:       dtype,
+			Dtype:       strings.ToUpper(dtype),
 			Shape:       shape,
 			DataOffsets: offsets,
-			ByteLength:  offsets[1] - offsets[0],
+			ByteLength:  byteLength,
 		})
 		if layer := extractLayerName(name); layer != "" && !layerSeen[layer] {
 			layerSeen[layer] = true
@@ -440,6 +466,23 @@ func ParseSafetensorsHeader(raw []byte) (*ParsedSafetensorsHeader, error) {
 
 	if len(tensors) == 0 {
 		return nil, errors.New("safetensors file contains no tensors")
+	}
+
+	var nonEmpty []SafetensorsTensorInfo
+	for _, t := range tensors {
+		if t.ByteLength > 0 {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	for i := 1; i < len(nonEmpty); i++ {
+		for j := i; j > 0 && nonEmpty[j-1].DataOffsets[0] > nonEmpty[j].DataOffsets[0]; j-- {
+			nonEmpty[j-1], nonEmpty[j] = nonEmpty[j], nonEmpty[j-1]
+		}
+	}
+	for i := 1; i < len(nonEmpty); i++ {
+		if nonEmpty[i].DataOffsets[0] < nonEmpty[i-1].DataOffsets[1] {
+			return nil, fmt.Errorf("overlapping safetensors data_offsets between %q and %q", nonEmpty[i-1].Name, nonEmpty[i].Name)
+		}
 	}
 
 	byName := make(map[string]SafetensorsTensorInfo, len(tensors))
@@ -465,6 +508,9 @@ func ParseSafetensorsHeader(raw []byte) (*ParsedSafetensorsHeader, error) {
 					}
 					scales = &s
 				}
+			}
+			if u.Shape[0] > math.MaxInt/2 || v.Shape[0] > math.MaxInt/2 {
+				return nil, fmt.Errorf("safetensors rank1-q4 dimension overflow on layer %q", layer)
 			}
 			rank1Layers = append(rank1Layers, Rank1LayerInfo{
 				Layer:  layer,

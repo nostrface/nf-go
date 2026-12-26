@@ -203,7 +203,11 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 
 	p := plan.Plan
 	if p.Runtime == runrt.RuntimeOllama && p.OllamaModelfilePath != "" && p.OllamaModelName != "" {
-		if err := os.WriteFile(p.OllamaModelfilePath, []byte("FROM "+p.Entrypoint+"\n"), 0o644); err != nil {
+		if strings.ContainsAny(p.Entrypoint, "\r\n\x00") {
+			return 0, fmt.Errorf("run: refusing unsafe entrypoint containing control characters for Ollama Modelfile")
+		}
+		escapedEntrypoint := `"` + strings.ReplaceAll(strings.ReplaceAll(p.Entrypoint, `\`, `\\`), `"`, `\"`) + `"`
+		if err := os.WriteFile(p.OllamaModelfilePath, []byte("FROM "+escapedEntrypoint+"\n"), 0o644); err != nil {
 			return 0, err
 		}
 		cmd := exec.Command("ollama", "create", p.OllamaModelName, "-f", p.OllamaModelfilePath)
@@ -320,10 +324,52 @@ func resolveRunTargetWithHF(target string, relays []string, revision string, aut
 }
 
 // resolveRunTarget resolves a run target: an infohash (40-64 hex) or a
-// model id (run.ts resolveRunTarget).
+// model id (run.ts resolveRunTarget), enforcing --author allowlists and
+// OfficialNostrFacePubkey precedence on infohash targets too.
 func resolveRunTarget(target string, relays []string, revision string, authors []string) (*nostr.ParsedModelEvent, error) {
 	clean := strings.TrimSpace(target)
 	if infoHashRe.MatchString(clean) {
+		var authorSet map[string]bool
+		if len(authors) > 0 {
+			authorSet = map[string]bool{}
+			for _, a := range authors {
+				h, err := normalizePubkey(a)
+				if err != nil {
+					return nil, err
+				}
+				authorSet[h] = true
+			}
+		}
+		pickBest := func(list []*nostr.ParsedModelEvent) *nostr.ParsedModelEvent {
+			var best *nostr.ParsedModelEvent
+			for _, p := range list {
+				if authorSet != nil && !authorSet[strings.ToLower(p.Event.Pubkey)] {
+					continue
+				}
+				if revision != "" && !revisionMatches(p.Revision, revision) {
+					continue
+				}
+				if best == nil {
+					best = p
+					continue
+				}
+				if authorSet == nil {
+					pOff := strings.EqualFold(p.Event.Pubkey, OfficialNostrFacePubkey)
+					bOff := strings.EqualFold(best.Event.Pubkey, OfficialNostrFacePubkey)
+					if pOff != bOff {
+						if pOff {
+							best = p
+						}
+						continue
+					}
+				}
+				if p.Event.CreatedAt > best.Event.CreatedAt {
+					best = p
+				}
+			}
+			return best
+		}
+
 		want := strings.ToLower(clean)
 		events, err := queryModelEvents(relays, map[string]any{
 			"kinds": []int{nostr.ModelEventKind},
@@ -332,9 +378,8 @@ func resolveRunTarget(target string, relays []string, revision string, authors [
 		if err != nil {
 			return nil, err
 		}
-		if len(events) > 0 {
-			sortParsedByCreatedDesc(events)
-			return events[0], nil
+		if best := pickBest(events); best != nil {
+			return best, nil
 		}
 		// Fallback: v2-only events don't match the "#x" tag filter.
 		fallback, err := queryModelEvents(relays, map[string]any{
@@ -344,12 +389,13 @@ func resolveRunTarget(target string, relays []string, revision string, authors [
 		if err != nil {
 			return nil, err
 		}
+		var matches []*nostr.ParsedModelEvent
 		for _, p := range fallback {
 			if strings.EqualFold(p.InfoHashHex, want) || strings.EqualFold(p.InfoHashV2, want) {
-				return p, nil
+				matches = append(matches, p)
 			}
 		}
-		return nil, nil
+		return pickBest(matches), nil
 	}
 	selected, _, err := resolveModelEvent(relays, clean, revision, authors)
 	return selected, err

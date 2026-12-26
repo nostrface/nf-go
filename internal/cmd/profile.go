@@ -35,6 +35,155 @@ func isValidLud16(addr string) bool {
 	return lud16Re.MatchString(strings.TrimSpace(addr))
 }
 
+var moneroBase58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+func keccak256Sum(input []byte) [32]byte {
+	rc := [24]uint64{
+		0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+		0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+		0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+		0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+		0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+		0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+	}
+	rotc := [24]uint{1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44}
+	piln := [24]int{10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1}
+	rotl := func(x uint64, s uint) uint64 { return (x << s) | (x >> (64 - s)) }
+
+	const rate = 136
+	var state [25]uint64
+	padLen := rate - (len(input) % rate)
+	padded := make([]byte, len(input)+padLen)
+	copy(padded, input)
+	padded[len(input)] ^= 0x01
+	padded[len(padded)-1] ^= 0x80
+
+	for off := 0; off < len(padded); off += rate {
+		for i := 0; i < 17; i++ {
+			var lane uint64
+			for b := 0; b < 8; b++ {
+				lane |= uint64(padded[off+i*8+b]) << (8 * b)
+			}
+			state[i] ^= lane
+		}
+		for r := 0; r < 24; r++ {
+			var bc [5]uint64
+			for x := 0; x < 5; x++ {
+				bc[x] = state[x] ^ state[x+5] ^ state[x+10] ^ state[x+15] ^ state[x+20]
+			}
+			for x := 0; x < 5; x++ {
+				t := bc[(x+4)%5] ^ rotl(bc[(x+1)%5], 1)
+				for y := 0; y < 25; y += 5 {
+					state[y+x] ^= t
+				}
+			}
+			t := state[1]
+			for i := 0; i < 24; i++ {
+				j := piln[i]
+				bc[0] = state[j]
+				state[j] = rotl(t, rotc[i])
+				t = bc[0]
+			}
+			for y := 0; y < 25; y += 5 {
+				for x := 0; x < 5; x++ {
+					bc[x] = state[y+x]
+				}
+				for x := 0; x < 5; x++ {
+					state[y+x] ^= (^bc[(x+1)%5]) & bc[(x+2)%5]
+				}
+			}
+			state[0] ^= rc[r]
+		}
+	}
+	var out [32]byte
+	for i := 0; i < 4; i++ {
+		for b := 0; b < 8; b++ {
+			out[i*8+b] = byte(state[i] >> (8 * b))
+		}
+	}
+	return out
+}
+
+func decodeMoneroBase58(addr string) ([]byte, bool) {
+	encodedSizes := [9]int{0, 2, 3, 5, 6, 7, 9, 10, 11}
+	fullBlocks := len(addr) / 11
+	remChars := len(addr) % 11
+	remBytes := -1
+	for idx, sz := range encodedSizes {
+		if sz == remChars {
+			remBytes = idx
+			break
+		}
+	}
+	if remBytes < 0 {
+		return nil, false
+	}
+	out := make([]byte, fullBlocks*8+remBytes)
+	outPos := 0
+	decodeBlock := func(chunk string, byteLen int) bool {
+		var hi, lo uint64
+		for i := 0; i < len(chunk); i++ {
+			d := strings.IndexByte(moneroBase58Alphabet, chunk[i])
+			if d < 0 {
+				return false
+			}
+			lo0 := lo & 0xffffffff
+			lo1 := lo >> 32
+			p0 := lo0*58 + uint64(d)
+			p1 := lo1*58 + (p0 >> 32)
+			newLo := (p1 << 32) | (p0 & 0xffffffff)
+			newHi := hi*58 + (p1 >> 32)
+			hi, lo = newHi, newLo
+		}
+		if hi != 0 {
+			return false
+		}
+		if byteLen < 8 && lo >= (uint64(1)<<uint(byteLen*8)) {
+			return false
+		}
+		for i := byteLen - 1; i >= 0; i-- {
+			out[outPos+i] = byte(lo & 0xff)
+			lo >>= 8
+		}
+		outPos += byteLen
+		return true
+	}
+	for b := 0; b < fullBlocks; b++ {
+		if !decodeBlock(addr[b*11:b*11+11], 8) {
+			return nil, false
+		}
+	}
+	if remChars > 0 && !decodeBlock(addr[fullBlocks*11:], remBytes) {
+		return nil, false
+	}
+	return out, true
+}
+
+// isValidMoneroAddress validates a Monero mainnet address including Base58
+// 11-char block decoding, network byte (18/42/19), and 4-byte Keccak-256 checksum.
+func isValidMoneroAddress(addr string) bool {
+	s := strings.TrimSpace(addr)
+	if !isValidMoneroAddressShape(s) {
+		return false
+	}
+	decoded, ok := decodeMoneroBase58(s)
+	if !ok {
+		return false
+	}
+	netByte := decoded[0]
+	validNet := (len(decoded) == 69 && (netByte == 18 || netByte == 42)) ||
+		(len(decoded) == 77 && netByte == 19)
+	if !validNet {
+		return false
+	}
+	split := len(decoded) - 4
+	sum := keccak256Sum(decoded[:split])
+	return decoded[split] == sum[0] &&
+		decoded[split+1] == sum[1] &&
+		decoded[split+2] == sum[2] &&
+		decoded[split+3] == sum[3]
+}
+
 // isValidMoneroAddressShape validates a Monero mainnet address shape:
 // 95-char standard/subaddress starting with '4' or '8', or 106-char integrated
 // address starting with '4', using only base58 alphabet characters.
@@ -252,8 +401,8 @@ func runProfileWithIO(args *cli.ParsedArgs, stdout, _ io.Writer) (int, error) {
 	if patch.Lud16 != nil && !isValidLud16(*patch.Lud16) {
 		return 0, fmt.Errorf("profile: invalid Lightning address --lud16 %q (expected user@domain)", *patch.Lud16)
 	}
-	if patch.Xmr != nil && !isValidMoneroAddressShape(*patch.Xmr) {
-		return 0, fmt.Errorf("profile: invalid Monero mainnet address --xmr (expected 95-char 4.../8... or 106-char 4... base58)")
+	if patch.Xmr != nil && !isValidMoneroAddress(*patch.Xmr) {
+		return 0, fmt.Errorf("profile: invalid Monero mainnet address --xmr (expected checksum-valid 95-char 4.../8... or 106-char 4... base58)")
 	}
 	if patch.Website != nil && !strings.HasPrefix(strings.TrimSpace(*patch.Website), "https://") {
 		return 0, fmt.Errorf("profile: --website must start with https://")

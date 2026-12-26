@@ -157,9 +157,11 @@ func Encode(v Value) ([]byte, error) {
 	return nil, errUnsupportedValue
 }
 
+const maxDecodeDepth = 64
+
 // Decode parses exactly one bencode value from data (the whole input).
 func Decode(data []byte) (Value, error) {
-	v, n, err := decodeAt(data, 0)
+	v, n, err := decodeAtDepth(data, 0, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +174,13 @@ func Decode(data []byte) (Value, error) {
 // decodeAt parses one value starting at data[off], returning the value and
 // the offset just past it.
 func decodeAt(data []byte, off int) (Value, int, error) {
+	return decodeAtDepth(data, off, 0)
+}
+
+func decodeAtDepth(data []byte, off int, depth int) (Value, int, error) {
+	if depth > maxDecodeDepth {
+		return nil, 0, errors.New("bencode: maximum nesting depth exceeded")
+	}
 	if off >= len(data) {
 		return nil, 0, errors.New("bencode: unexpected end of input")
 	}
@@ -196,7 +205,7 @@ func decodeAt(data []byte, off int) (Value, int, error) {
 		var out List
 		i := off + 1
 		for i < len(data) && data[i] != 'e' {
-			v, n, err := decodeAt(data, i)
+			v, n, err := decodeAtDepth(data, i, depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -211,7 +220,7 @@ func decodeAt(data []byte, off int) (Value, int, error) {
 		d := &Dict{}
 		i := off + 1
 		for i < len(data) && data[i] != 'e' {
-			k, n, err := decodeAt(data, i)
+			k, n, err := decodeAtDepth(data, i, depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -219,7 +228,7 @@ func decodeAt(data []byte, off int) (Value, int, error) {
 			if !ok {
 				return nil, 0, errors.New("bencode: non-string dict key")
 			}
-			v, n2, err := decodeAt(data, n)
+			v, n2, err := decodeAtDepth(data, n, depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
