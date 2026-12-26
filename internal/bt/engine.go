@@ -165,9 +165,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	cfg.DataDir = os.TempDir()
 
 	cl, err := torrent.NewClient(cfg)
-	if err != nil && opts.ListenPort > 0 && isAddrInUseError(err) {
+	if err != nil && isBindConflictError(err) {
 		cfg.ListenPort = 0
-		cl, err = torrent.NewClient(cfg)
+		for attempt := 0; attempt < 6 && err != nil && isBindConflictError(err); attempt++ {
+			cl, err = torrent.NewClient(cfg)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("bt engine: %w", err)
@@ -185,13 +187,15 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	return &Engine{client: cl, transports: transports}, nil
 }
 
-func isAddrInUseError(err error) bool {
+func isBindConflictError(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "address already in use") ||
-		strings.Contains(msg, "only one usage of each socket address")
+		strings.Contains(msg, "only one usage of each socket address") ||
+		strings.Contains(msg, "forbidden by its access permissions") ||
+		strings.Contains(msg, "subsequent listen")
 }
 
 func (e *Engine) Name() string         { return "anacrolix/torrent" }
