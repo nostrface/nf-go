@@ -5,14 +5,17 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
-func fileDevInoKey(st os.FileInfo) string {
-	if si, ok := st.Sys().(*syscall.Stat_t); ok {
-		return fmt.Sprintf("%d:%d", uint64(si.Dev), uint64(si.Ino))
+func fileDevInoKey(absPath string, st os.FileInfo) string {
+	if st != nil {
+		if si, ok := st.Sys().(*syscall.Stat_t); ok {
+			return fmt.Sprintf("%d:%d", uint64(si.Dev), uint64(si.Ino))
+		}
 	}
-	return "0:0"
+	return "path:" + filepath.Clean(absPath)
 }
 
 func statfsFreeBytes(probe string) int64 {

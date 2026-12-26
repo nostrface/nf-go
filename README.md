@@ -5,9 +5,17 @@ Single-binary Go implementation of the [NostrFace](https://nostrface.co) CLI (`n
 ## Build & Test
 
 ```bash
+# Linux / macOS
 CGO_ENABLED=0 go build -o nf ./cmd/nf
 go vet ./...
 go test -race ./...
+```
+
+```powershell
+# Windows (PowerShell)
+$env:CGO_ENABLED="0"; go build -o nf.exe .\cmd\nf
+go vet ./...
+$env:CGO_ENABLED="0"; go test ./...
 ```
 
 ## Features

@@ -390,7 +390,7 @@ func downloadAndVerifyHFNonLFSFile(
 			continue
 		}
 
-		if rerr := os.Rename(partPath, dest); rerr != nil {
+		if rerr := download.AtomicRename(partPath, dest); rerr != nil {
 			_ = os.Remove(partPath)
 			lastErr = rerr.Error()
 			continue
@@ -503,7 +503,7 @@ func packAndOptionallyPublishHFDir(
 	}
 
 	name := filepath.Base(dirAbs)
-	if name == "" || name == "." || name == string(filepath.Separator) {
+	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) || strings.ContainsAny(name, "/\\:\x00") {
 		name = safeModelFolder(imp.ModelID)
 	}
 	trackers := resolveTrackers(extraTrackers, noDefaultTrackers)

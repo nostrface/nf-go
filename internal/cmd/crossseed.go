@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -104,31 +105,32 @@ func crossSeedDefaultStagingRoot() string {
 }
 
 func defaultDataDir() string {
-	if x := os.Getenv("XDG_DATA_HOME"); x != "" {
+	if x := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); x != "" {
 		return x
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".local/share"
+	if home := userHomeDir(); home != "" {
+		return filepath.Join(home, ".local", "share")
 	}
-	return filepath.Join(home, ".local", "share")
+	return filepath.Join(os.TempDir(), "nostrface-data")
 }
 
 func defaultCacheDir() string {
-	if x := os.Getenv("XDG_CACHE_HOME"); x != "" {
+	if x := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); x != "" {
 		return x
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".cache"
+	if home := userHomeDir(); home != "" {
+		return filepath.Join(home, ".cache")
 	}
-	return filepath.Join(home, ".cache")
+	if dir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return dir
+	}
+	return filepath.Join(os.TempDir(), "nostrface-cache")
 }
 
 // discoverCrossSeedRoots mirrors discoverDefaultModelDirs + buildScanRoots.
 func discoverCrossSeedRoots(auto bool, dirs []string) []scanRoot {
 	var candidates []scanRoot
-	home, _ := os.UserHomeDir()
+	home := userHomeDir()
 	xdgCache := defaultCacheDir()
 
 	hfDir := os.Getenv("HF_HUB_CACHE")
@@ -144,19 +146,25 @@ func discoverCrossSeedRoots(auto bool, dirs []string) []scanRoot {
 	if ollamaModels := os.Getenv("OLLAMA_MODELS"); ollamaModels != "" {
 		candidates = append(candidates, scanRoot{storeOllama, filepath.Join(ollamaModels, "blobs")})
 	}
-	candidates = append(candidates,
-		scanRoot{storeOllama, filepath.Join(home, ".ollama", "models", "blobs")},
-		scanRoot{storeOllama, "/usr/share/ollama/.ollama/models/blobs"},
-		scanRoot{storeLMStudio, filepath.Join(home, ".lmstudio", "models")},
-		scanRoot{storeLMStudio, filepath.Join(xdgCache, "lm-studio", "models")},
-	)
+	if home != "" {
+		candidates = append(candidates, scanRoot{storeOllama, filepath.Join(home, ".ollama", "models", "blobs")})
+	}
+	if runtime.GOOS != "windows" {
+		candidates = append(candidates, scanRoot{storeOllama, "/usr/share/ollama/.ollama/models/blobs"})
+	}
+	if home != "" {
+		candidates = append(candidates, scanRoot{storeLMStudio, filepath.Join(home, ".lmstudio", "models")})
+	}
+	candidates = append(candidates, scanRoot{storeLMStudio, filepath.Join(xdgCache, "lm-studio", "models")})
 	msBase := os.Getenv("MODELSCOPE_CACHE")
 	if msBase == "" {
 		msBase = filepath.Join(xdgCache, "modelscope")
 	}
 	candidates = append(candidates, scanRoot{storeModelScope, filepath.Join(msBase, "hub")})
 	// OpenAgents store (cross-seed.ts:151).
-	candidates = append(candidates, scanRoot{storeOpenAgents, filepath.Join(home, ".openagents", "models")})
+	if home != "" {
+		candidates = append(candidates, scanRoot{storeOpenAgents, filepath.Join(home, ".openagents", "models")})
+	}
 
 	wanted := auto || len(dirs) == 0
 	roots := []scanRoot{}
@@ -325,17 +333,16 @@ func scanLocalStoresForHashes(roots []scanRoot, events []*nostr.ParsedModelEvent
 			if !ok {
 				continue
 			}
-			inodeKey := fileDevInoKey(st)
+			targetPath := abs
+			if rp, err := filepath.EvalSymlinks(abs); err == nil {
+				targetPath = rp
+			}
+			inodeKey := fileDevInoKey(targetPath, st)
 			if visitedInodes[inodeKey] {
 				continue
 			}
 			visitedInodes[inodeKey] = true
 			summary.FilesSizeMatched++
-
-			targetPath := abs
-			if rp, err := filepath.EvalSymlinks(abs); err == nil {
-				targetPath = rp
-			}
 
 			if m := ollamaBlobRe.FindStringSubmatch(ent.Name()); m != nil {
 				candidate := strings.ToLower(m[1])
@@ -439,7 +446,8 @@ func matchCompleteSwarms(events []*nostr.ParsedModelEvent, byHash map[string]*lo
 }
 
 // stageCrossSeedSymlinks mirrors stageCrossSeedSymlinks (cross-seed.ts):
-// a 0-byte symlink tree under the staging root pointing at the original bytes.
+// a 0-byte symlink (or same-volume hardlink fallback on Windows without
+// Developer Mode) tree under the staging root pointing at the original bytes.
 func stageCrossSeedSymlinks(stagingRoot string, ev *nostr.ParsedModelEvent, byHash map[string]*localMatchedFile) (string, error) {
 	swarmDir := filepath.Join(stagingRoot, strings.ToLower(ev.InfoHashHex))
 	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
@@ -457,13 +465,20 @@ func stageCrossSeedSymlinks(stagingRoot string, ev *nostr.ParsedModelEvent, byHa
 		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
 			return "", err
 		}
+		localStat, err := os.Stat(local.AbsPath)
+		if err != nil {
+			return "", err
+		}
 		if lst, err := os.Lstat(linkPath); err == nil {
-			if lst.Mode()&os.ModeSymlink == 0 {
+			if lst.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(linkPath)
+			} else if lst.Mode().IsRegular() && os.SameFile(lst, localStat) {
+				continue
+			} else {
 				return "", fmt.Errorf("cross-seed: refusing to overwrite non-symlink at %s", linkPath)
 			}
-			_ = os.Remove(linkPath)
 		}
-		if err := os.Symlink(local.AbsPath, linkPath); err != nil {
+		if err := createSymlinkOrHardlink(local.AbsPath, linkPath); err != nil {
 			return "", err
 		}
 	}

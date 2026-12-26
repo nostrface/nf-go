@@ -246,7 +246,40 @@ func TestSafeJoin(t *testing.T) {
 	if p, ok := SafeJoin(dir, "sub/a.bin"); !ok || p != filepath.Join(dir, "sub/a.bin") {
 		t.Fatalf("safe path rejected: %q %v", p, ok)
 	}
-	for _, bad := range []string{"../evil", "a/../../evil", "/abs/path"} {
+	for _, bad := range []string{
+		"",
+		".",
+		"./a.bin",
+		"a/./b.bin",
+		"a/../b.bin",
+		"../evil",
+		"a/../../evil",
+		"/abs/path",
+		"trailing/",
+		`sub\a.bin`,
+		"a\x00b",
+		"C:evil",
+		"file.gguf:stream",
+		"sub/file.gguf:Zone.Identifier",
+		"bad<name.bin",
+		"bad>name.bin",
+		`bad"name.bin`,
+		"bad|name.bin",
+		"bad?name.bin",
+		"bad*name.bin",
+		"CON",
+		"PRN",
+		"AUX",
+		"NUL",
+		"NUL.gguf",
+		"sub/con.txt",
+		"COM1",
+		"COM9.bin",
+		"LPT1",
+		"LPT9.safetensors",
+		"trailing.",
+		"trailing ",
+	} {
 		if _, ok := SafeJoin(dir, bad); ok {
 			t.Fatalf("unsafe path %q accepted", bad)
 		}
@@ -260,6 +293,35 @@ func TestSafeJoin(t *testing.T) {
 	}
 	if _, ok := SafeJoin(dir, "models/..config"); !ok {
 		t.Fatal("a..b-style interior dots are fine; models/..config should be accepted")
+	}
+	for _, okName := range []string{"config.json", "console.py", "auxiliary.bin", "null.txt", ".gitattributes"} {
+		if _, ok := SafeJoin(dir, okName); !ok {
+			t.Fatalf("legitimate path %q must be accepted", okName)
+		}
+	}
+}
+
+func TestAtomicRenameClearsReadOnlyDest(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "weights.bin.part")
+	dst := filepath.Join(dir, "weights.bin")
+	if err := os.WriteFile(dst, []byte("old-readonly"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dst, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dst, 0o644) })
+
+	if err := os.WriteFile(src, []byte("new-verified"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicRename(src, dst); err != nil {
+		t.Fatalf("AtomicRename over read-only dst failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "new-verified" {
+		t.Fatalf("unexpected dst content: %q err=%v", got, err)
 	}
 }
 

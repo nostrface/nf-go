@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 func TestEngineSeedAndFetchHybridWithVirtualPads(t *testing.T) {
@@ -212,5 +214,46 @@ func TestEnginePartialSliceFetchAndSeed(t *testing.T) {
 	gotA3, err := os.ReadFile(filepath.Join(peerDir, "shard-00.safetensors"))
 	if err != nil || !bytes.Equal(gotA3, payloadA) {
 		t.Fatalf("peer3 shard-00 mismatch: err=%v len=%d", err, len(gotA3))
+	}
+}
+
+func TestOpenTorrentRejectsUnsafePaths(t *testing.T) {
+	sc := newDirStorage(t.TempDir(), false)
+	badSegments := [][]string{
+		{"..", "evil.bin"},
+		{".", "evil.bin"},
+		{"a/b", "evil.bin"},
+		{`sub\evil.bin`},
+		{"file.gguf:Zone.Identifier"},
+		{"C:evil.bin"},
+		{"CON"},
+		{"sub", "NUL.gguf"},
+		{"COM1"},
+		{"LPT9.txt"},
+		{"bad*name.bin"},
+		{"bad?name.bin"},
+	}
+	for _, segs := range badSegments {
+		info := &metainfo.Info{
+			Name:        "safe-root",
+			PieceLength: 16384,
+			Files: []metainfo.FileInfo{
+				{Length: 10, Path: segs},
+			},
+		}
+		if _, err := sc.OpenTorrent(context.Background(), info, metainfo.Hash{}); err == nil {
+			t.Fatalf("expected OpenTorrent to reject unsafe path segments %v", segs)
+		}
+	}
+	// Single-file torrent with unsafe info.Name
+	for _, badName := range []string{"model.gguf:ads", `sub\model.gguf`, "NUL", "CON.gguf", "bad|name.gguf"} {
+		info := &metainfo.Info{
+			Name:        badName,
+			PieceLength: 16384,
+			Length:      10,
+		}
+		if _, err := sc.OpenTorrent(context.Background(), info, metainfo.Hash{}); err == nil {
+			t.Fatalf("expected OpenTorrent to reject unsafe single-file name %q", badName)
+		}
 	}
 }

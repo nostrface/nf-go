@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +59,11 @@ func TestRunDryRunFakeRelaySmoke(t *testing.T) {
 
 	relayURL := startFakeRelay(t, ev)
 
-	bin := filepath.Join(dir, "nostrface")
+	binName := "nostrface"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	bin := filepath.Join(dir, binName)
 	build := exec.Command("go", "build", "-o", bin, "./cmd/nf")
 	build.Dir = rootAbs
 	if out, err := build.CombinedOutput(); err != nil {

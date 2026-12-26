@@ -488,6 +488,50 @@ func isPadRelPath(rel string) bool {
 	return rel == ".pad" || strings.HasPrefix(rel, ".pad/")
 }
 
+func isDOSReservedTorrentSegment(seg string) bool {
+	trimmed := strings.TrimRight(seg, ". ")
+	stem := trimmed
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+func isValidTorrentRelPath(rel string, rawParts []string) bool {
+	for _, raw := range rawParts {
+		if strings.Contains(raw, "/") {
+			return false
+		}
+	}
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
+		return false
+	}
+	if strings.ContainsAny(rel, "\x00\\:<>\"|?*") {
+		return false
+	}
+	if filepath.IsAbs(rel) {
+		return false
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return false
+		}
+		if isDOSReservedTorrentSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
 // ---------------------------------------------------------------------------
 // Virtual BEP-47 .pad/* direct-directory storage for anacrolix/torrent
 // ---------------------------------------------------------------------------
@@ -531,10 +575,17 @@ func (c *dirStorageClient) OpenTorrent(_ context.Context, info *metainfo.Info, _
 		isPad := fi.Attr == "p" || isPadRelPath(rel)
 		dest := ""
 		if !isPad {
+			rawParts := fi.Path
+			if len(rawParts) == 0 {
+				rawParts = []string{info.Name}
+			}
+			if !isValidTorrentRelPath(rel, rawParts) {
+				return storage.TorrentImpl{}, fmt.Errorf("bt storage: unsafe torrent path %q", rel)
+			}
 			joined := filepath.Join(absRoot, filepath.FromSlash(rel))
 			clean := filepath.Clean(joined)
 			relCheck, rerr := filepath.Rel(absRoot, clean)
-			if rerr != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+			if rerr != nil || relCheck == "" || relCheck == "." || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
 				return storage.TorrentImpl{}, fmt.Errorf("bt storage: unsafe torrent path %q", rel)
 			}
 			dest = clean

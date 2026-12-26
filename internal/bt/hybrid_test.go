@@ -297,7 +297,10 @@ func TestHybridValidation(t *testing.T) {
 		{"piece length too small", Options{Name: "n", PieceLength: 8192, Files: ok}},
 		{"piece length not power of two", Options{Name: "n", PieceLength: 24576, Files: ok}},
 		{"empty name", Options{Name: "", PieceLength: 16384, Files: ok}},
+		{"dot name", Options{Name: ".", PieceLength: 16384, Files: ok}},
 		{"name with slash", Options{Name: "a/b", PieceLength: 16384, Files: ok}},
+		{"name with backslash", Options{Name: `a\b`, PieceLength: 16384, Files: ok}},
+		{"name with colon", Options{Name: "C:model", PieceLength: 16384, Files: ok}},
 		{"no files", Options{Name: "n", PieceLength: 16384}},
 		{"duplicate path", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
 			{Path: "a", Data: []byte("x")}, {Path: "a", Data: []byte("y")},
@@ -307,6 +310,12 @@ func TestHybridValidation(t *testing.T) {
 		}}},
 		{"invalid path", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
 			{Path: "../escape", Data: []byte("x")},
+		}}},
+		{"path with backslash", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
+			{Path: `sub\file.bin`, Data: []byte("x")},
+		}}},
+		{"path with colon ADS", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
+			{Path: "file.bin:stream", Data: []byte("x")},
 		}}},
 		{"declared size mismatch", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
 			{Path: "a", Data: []byte("x"), Size: 99},

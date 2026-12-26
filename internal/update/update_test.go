@@ -35,6 +35,18 @@ func TestCompareSemver(t *testing.T) {
 	}
 }
 
+func TestAssetNameForWindowsAmd64AndArm64(t *testing.T) {
+	if got, err := AssetNameFor("windows", "amd64"); err != nil || got != "nf-windows-amd64.exe" {
+		t.Fatalf("windows/amd64 = (%q, %v), want nf-windows-amd64.exe", got, err)
+	}
+	if got, err := AssetNameFor("windows", "arm64"); err != nil || got != "nf-windows-arm64.exe" {
+		t.Fatalf("windows/arm64 = (%q, %v), want nf-windows-arm64.exe", got, err)
+	}
+	if _, err := AssetNameFor("windows", "386"); err == nil {
+		t.Fatal("expected unsupported arch error for windows/386")
+	}
+}
+
 func TestPassiveCheckPrintsFromCacheAndRespectsOptOut(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cacheDir)

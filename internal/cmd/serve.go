@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -95,6 +96,13 @@ func serveHFProxy(opts hfproxy.Options, sig <-chan os.Signal) (int, error) {
 	return serveHFProxyWithUI(opts, false, false, sig)
 }
 
+func hfEndpointUsage(endpoint, goos string) string {
+	if goos == "windows" {
+		return `$env:HF_ENDPOINT="` + endpoint + `"`
+	}
+	return "export HF_ENDPOINT=" + endpoint
+}
+
 func serveHFProxyWithUI(opts hfproxy.Options, uiEnabled, openBrowser bool, sig <-chan os.Signal) (int, error) {
 	srv, err := hfproxy.NewServer(opts)
 	if err != nil {
@@ -136,7 +144,7 @@ func serveHFProxyWithUI(opts hfproxy.Options, uiEnabled, openBrowser bool, sig <
 		"p2p":              opts.P2P,
 		"upstreamFallback": opts.UpstreamFallback,
 		"relays":           srv.Relays(),
-		"usage":            "export HF_ENDPOINT=" + endpoint,
+		"usage":            hfEndpointUsage(endpoint, runtime.GOOS),
 	}
 	if uiEnabled {
 		banner["uiUrl"] = endpoint + "/ui"

@@ -63,8 +63,16 @@ func DefaultCacheDir() string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		return filepath.Join(xdg, "nostrface", "hf-proxy")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		home = strings.TrimSpace(os.Getenv("USERPROFILE"))
+	}
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+			home = h
+		}
+	}
+	if home == "" {
 		home = os.TempDir()
 	}
 	return filepath.Join(home, ".cache", "nostrface", "hf-proxy")
@@ -985,7 +993,7 @@ func (s *Server) downloadUnhashed(ctx context.Context, f nostr.ParsedModelFile, 
 				lastErr = fmt.Errorf("size mismatch for %s (expected %d, got %d)", f.Name, f.Size, n)
 				continue
 			}
-			return os.Rename(part, dest)
+			return download.AtomicRename(part, dest)
 		}
 	}
 	if lastErr != nil {

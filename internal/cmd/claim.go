@@ -52,8 +52,11 @@ func resolvePublisherKeyPath(explicit string) (string, error) {
 	if cfgDir := strings.TrimSpace(os.Getenv("NF_CONFIG_DIR")); cfgDir != "" {
 		return filepath.Join(cfgDir, claimDefaultKeyName), nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "nostrface", claimDefaultKeyName), nil
+	}
+	home := userHomeDir()
+	if home == "" {
 		return "", errors.New("claim: could not determine home directory; pass --key-file <path>")
 	}
 	return filepath.Join(home, ".config", "nostrface", claimDefaultKeyName), nil

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -511,7 +512,11 @@ func TestPatchCLIBinaryInspectSmoke(t *testing.T) {
 	if err := os.WriteFile(patchFile, buildMockPatchSafetensors(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(dir, "nf")
+	binName := "nf"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	bin := filepath.Join(dir, binName)
 	build := exec.Command("go", "build", "-o", bin, "./cmd/nf")
 	build.Dir = rootAbs
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -530,5 +535,46 @@ func TestPatchCLIBinaryInspectSmoke(t *testing.T) {
 	}
 	if doc["ok"] != true || doc["format"] != "rank1-q4" || doc["qrReady"] != true {
 		t.Fatalf("unexpected CLI output: %s", out)
+	}
+}
+
+func TestPatchApplyRejectsUnsafeIndexShardPaths(t *testing.T) {
+	dir := t.TempDir()
+	patchFile := filepath.Join(dir, "patch.safetensors")
+	if err := os.WriteFile(patchFile, buildMockPatchSafetensors(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modelDir := filepath.Join(dir, "sharded")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	unsafePaths := []string{
+		"../escape.safetensors",
+		"/abs/shard.safetensors",
+		`sub\shard.safetensors`,
+		"shard.safetensors:ads",
+		"C:shard.safetensors",
+		"NUL",
+		"CON.safetensors",
+		"COM1",
+		"LPT9.safetensors",
+		"bad?.safetensors",
+		"bad*.safetensors",
+	}
+	for _, bad := range unsafePaths {
+		idxObj := map[string]any{
+			"weight_map": map[string]string{
+				"model.layers.0.proj.weight": bad,
+			},
+		}
+		idxRaw, _ := json.Marshal(idxObj)
+		if err := os.WriteFile(filepath.Join(modelDir, "model.safetensors.index.json"), idxRaw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if _, err := runPatchApply(patchApplyOpts{Target: patchFile, ModelPath: modelDir, DryRun: true}, &buf); err == nil || !strings.Contains(err.Error(), "invalid shard path") {
+			t.Fatalf("expected invalid shard path error for %q, got %v", bad, err)
+		}
 	}
 }

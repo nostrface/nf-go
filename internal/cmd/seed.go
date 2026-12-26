@@ -97,11 +97,14 @@ func nameCandidates(dir string, p *nostr.ParsedModelEvent, explicit string) []st
 	seen := map[string]bool{}
 	out := make([]string, 0, len(raw))
 	for _, s := range raw {
-		if s == "" || strings.Contains(s, "/") || seen[s] {
+		if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\:\x00") || seen[s] {
 			continue
 		}
 		seen[s] = true
 		out = append(out, s)
+	}
+	if len(out) == 0 {
+		out = append(out, safeModelFolder(p.ModelID))
 	}
 	return out
 }

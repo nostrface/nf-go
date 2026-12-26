@@ -27,6 +27,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -609,7 +610,7 @@ func downloadFileParallel(
 
 	var status string
 	if strings.EqualFold(actual, strings.ToLower(expectedSha256)) {
-		if err := os.Rename(partPath, destPath); err != nil {
+		if err := AtomicRename(partPath, destPath); err != nil {
 			return "", 0, err
 		}
 		status = StatusVerified
@@ -758,7 +759,7 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 	if existing > 0 && opts.FileSize > 0 && existing >= opts.FileSize {
 		if existing == opts.FileSize {
 			if existingSha, hashedSz, herr := sha256FileSized(partPath); herr == nil && strings.EqualFold(existingSha, strings.ToLower(expectedSha256)) {
-				if rerr := os.Rename(partPath, destPath); rerr != nil {
+				if rerr := AtomicRename(partPath, destPath); rerr != nil {
 					return "", 0, rerr
 				}
 				return StatusVerified, hashedSz, nil
@@ -793,7 +794,7 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 		if existingSha, hashedSz, herr := sha256FileSized(partPath); herr == nil &&
 			strings.EqualFold(existingSha, strings.ToLower(expectedSha256)) &&
 			(opts.FileSize <= 0 || hashedSz == opts.FileSize) {
-			if rerr := os.Rename(partPath, destPath); rerr != nil {
+			if rerr := AtomicRename(partPath, destPath); rerr != nil {
 				return "", 0, rerr
 			}
 			return StatusVerified, hashedSz, nil
@@ -901,7 +902,7 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 
 	actual := hex.EncodeToString(hash.Sum(nil))
 	if strings.EqualFold(actual, strings.ToLower(expectedSha256)) {
-		if err := os.Rename(partPath, destPath); err != nil {
+		if err := AtomicRename(partPath, destPath); err != nil {
 			return "", 0, err
 		}
 		status = StatusVerified
@@ -920,24 +921,92 @@ func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, 
 	return status, written, nil
 }
 
-// SafeJoin resolves name under dir, refusing empty paths, "." self-references,
-// absolute/drive-letter paths, null bytes, backslashes, or escaping segments.
+// AtomicRename renames src over dst, clearing any read-only attribute on an
+// existing dst and retrying with short backoff (25ms..250ms) for transient
+// Windows Defender / antivirus / indexer sharing locks.
+func AtomicRename(src, dst string) error {
+	clearReadOnly := func(p string) {
+		if st, err := os.Lstat(p); err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().Perm()&0o200 == 0 {
+			_ = os.Chmod(p, st.Mode().Perm()|0o200)
+		}
+	}
+	clearReadOnly(dst)
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if _, serr := os.Lstat(src); errors.Is(serr, os.ErrNotExist) {
+		return err
+	}
+	for _, d := range []time.Duration{
+		25 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+	} {
+		time.Sleep(d)
+		clearReadOnly(dst)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+		if _, serr := os.Lstat(src); errors.Is(serr, os.ErrNotExist) {
+			return err
+		}
+	}
+	return err
+}
+
+func isDOSReservedName(seg string) bool {
+	trimmed := strings.TrimRight(seg, ". ")
+	stem := trimmed
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+func isValidRelPath(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return false
+	}
+	if strings.ContainsAny(name, "\x00\\:<>\"|?*") {
+		return false
+	}
+	if filepath.IsAbs(name) {
+		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return false
+		}
+		if isDOSReservedName(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// SafeJoin resolves name under dir, refusing empty paths, "."/".." segments,
+// absolute/drive-letter/ADS (":") paths, null bytes, backslashes, Windows
+// wildcard/illegal chars (< > " | ? *), DOS device basenames, or escaping paths.
 func SafeJoin(dir, name string) (string, bool) {
-	if name == "" || strings.ContainsAny(name, "\x00\\") {
-		return "", false
-	}
-	// Reject Windows drive-letter prefixes (e.g. C:foo or C:/foo) on all platforms.
-	if len(name) >= 2 && name[1] == ':' && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) {
-		return "", false
-	}
-	if strings.HasPrefix(name, "/") || filepath.IsAbs(name) {
+	if dir == "" || !isValidRelPath(name) {
 		return "", false
 	}
 	base, err := filepath.Abs(dir)
 	if err != nil {
 		return "", false
 	}
-	abs, err := filepath.Abs(filepath.Join(base, name))
+	abs, err := filepath.Abs(filepath.Join(base, filepath.FromSlash(name)))
 	if err != nil {
 		return "", false
 	}

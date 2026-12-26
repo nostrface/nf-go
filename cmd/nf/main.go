@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"syscall"
 
 	"github.com/nostrface/nf-go/internal/cli"
@@ -68,5 +69,18 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func isEPIPE(err error) bool {
-	return errors.Is(err, syscall.EPIPE)
+	return isEPIPEForOS(err, runtime.GOOS)
+}
+
+func isEPIPEForOS(err error, goos string) bool {
+	if errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	if goos == "windows" {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && (errno == 109 || errno == 232) {
+			return true
+		}
+	}
+	return false
 }

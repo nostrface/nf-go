@@ -74,15 +74,7 @@ func resolveHfCacheDir(explicit string) string {
 		}
 		return filepath.Join(abs, "hub")
 	}
-	xdg := os.Getenv("XDG_CACHE_HOME")
-	if xdg == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			home = "."
-		}
-		xdg = filepath.Join(home, ".cache")
-	}
-	return filepath.Join(xdg, "huggingface", "hub")
+	return filepath.Join(defaultCacheDir(), "huggingface", "hub")
 }
 
 // parseHfCacheFolder mirrors seed-hf-cache.ts parseHfCacheFolder:
@@ -428,6 +420,9 @@ func runSeedHfCache(a *cli.ParsedArgs) (int, error) {
 		tail := snap.ModelID
 		if i := strings.LastIndex(tail, "/"); i >= 0 {
 			tail = tail[i+1:]
+		}
+		if tail == "" || tail == "." || tail == ".." || strings.ContainsAny(tail, "/\\:\x00") {
+			tail = safeModelFolder(snap.ModelID)
 		}
 		pieceLength := bt.SuggestPieceLength(snap.TotalSize)
 		var sources []bt.FileSource

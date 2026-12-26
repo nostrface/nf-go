@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -369,23 +370,28 @@ func TestSeedHfCachePublishMissingNsec(t *testing.T) {
 }
 
 func TestResolveHfCacheDirPrecedence(t *testing.T) {
-	t.Setenv("HF_HUB_CACHE", "/tmp/hf1")
-	t.Setenv("HF_HOME", "/tmp/hfhome")
-	t.Setenv("XDG_CACHE_HOME", "/tmp/xdg")
-	if got := resolveHfCacheDir(""); got != "/tmp/hf1" {
-		t.Fatalf("HF_HUB_CACHE precedence: %s", got)
+	base := t.TempDir()
+	hf1 := filepath.Join(base, "hf1")
+	hfHome := filepath.Join(base, "hfhome")
+	xdg := filepath.Join(base, "xdg")
+	explicit := filepath.Join(base, "explicit")
+	t.Setenv("HF_HUB_CACHE", hf1)
+	t.Setenv("HF_HOME", hfHome)
+	t.Setenv("XDG_CACHE_HOME", xdg)
+	if got := resolveHfCacheDir(""); got != hf1 {
+		t.Fatalf("HF_HUB_CACHE precedence: %s (want %s)", got, hf1)
 	}
 	os.Unsetenv("HF_HUB_CACHE")
-	if got := resolveHfCacheDir(""); got != filepath.Join("/tmp/hfhome", "hub") {
+	if got := resolveHfCacheDir(""); got != filepath.Join(hfHome, "hub") {
 		t.Fatalf("HF_HOME precedence: %s", got)
 	}
 	os.Unsetenv("HF_HOME")
-	if got := resolveHfCacheDir(""); got != filepath.Join("/tmp/xdg", "huggingface", "hub") {
+	if got := resolveHfCacheDir(""); got != filepath.Join(xdg, "huggingface", "hub") {
 		t.Fatalf("XDG precedence: %s", got)
 	}
 	os.Unsetenv("XDG_CACHE_HOME")
-	if got := resolveHfCacheDir("/explicit"); got != "/explicit" {
-		t.Fatalf("explicit precedence: %s", got)
+	if got := resolveHfCacheDir(explicit); got != explicit {
+		t.Fatalf("explicit precedence: %s (want %s)", got, explicit)
 	}
 }
 
@@ -468,7 +474,11 @@ func TestTorznabSubprocessSmoke(t *testing.T) {
 		[]nostr.ModelFile{{Name: "model.gguf", Size: 7, SHA256: strings.Repeat("b", 64)}}, "rev1")
 	relayURL := startFakeRelay(t, ev)
 
-	bin := filepath.Join(dir, "nostrface")
+	binName := "nostrface"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	bin := filepath.Join(dir, binName)
 	build := exec.Command("go", "build", "-o", bin, "./cmd/nf")
 	build.Dir = rootAbs
 	if out, err := build.CombinedOutput(); err != nil {
@@ -510,17 +520,22 @@ func TestTorznabSubprocessSmoke(t *testing.T) {
 	}
 	t.Logf("caps XML:\n%s", body)
 
-	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+	if runtime.GOOS == "windows" {
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}
 	waitErr := make(chan error, 1)
 	go func() { waitErr <- cmd.Wait() }()
 	select {
 	case err := <-waitErr:
-		if err != nil {
+		if err != nil && runtime.GOOS != "windows" {
 			t.Fatalf("unexpected exit after SIGINT: %v", err)
 		}
 	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
 		t.Fatal("torznab did not exit cleanly after SIGINT")
 	}
 }

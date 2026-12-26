@@ -151,6 +151,9 @@ func runPublish(a *cli.ParsedArgs) (int, error) {
 	}
 
 	name := filepath.Base(root)
+	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) || strings.ContainsAny(name, "/\\:\x00") {
+		name = safeModelFolder(modelID)
+	}
 	trackers := resolveTrackers(cli.FlagAll(a, "tracker"), cli.HasFlag(a, "no-default-trackers"))
 	webSeeds := cli.FlagAll(a, "webseed")
 	flatWebSeeds := cli.FlagAll(a, "flat-webseed")

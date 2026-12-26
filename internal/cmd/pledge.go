@@ -99,20 +99,17 @@ func fmtSize(bytes int64) string {
 }
 
 func pledgeConfigPath() string {
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	base := filepath.Join(os.Getenv("HOME"), ".config")
-	if strings.TrimSpace(xdg) != "" {
-		base = xdg
-	}
-	return filepath.Join(base, "nostrface", "seeder.json")
+	return filepath.Join(nostrfaceConfigDir(), "seeder.json")
 }
 
 func pledgeDefaultDir() string {
 	// Inside the official Docker image, /data is the mounted volume
-	if _, err := os.Stat("/data"); err == nil && os.Getenv("HOME") == "/home/node" {
-		return "/data/models"
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat("/data"); err == nil && userHomeDir() == "/home/node" {
+			return "/data/models"
+		}
 	}
-	return filepath.Join(os.Getenv("HOME"), ".local", "share", "nostrface", "seeded")
+	return filepath.Join(defaultDataDir(), "nostrface", "seeded")
 }
 
 // pledgeDirUsageBytes mirrors dirUsageBytes (pledge.ts:137): recursive sum of
@@ -474,17 +471,37 @@ func fetchStatsArchives(statsURL string) ([]statsArchiveEntry, error) {
 }
 
 func resolveNfBinary() string {
-	localBin := filepath.Join(os.Getenv("HOME"), ".local", "bin", "nf")
-	if _, err := os.Stat(localBin); err == nil {
-		return localBin
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil && resolved != "" {
+			exe = resolved
+		}
+		lower := strings.ToLower(exe)
+		if !strings.HasSuffix(lower, ".test") && !strings.HasSuffix(lower, ".test.exe") {
+			return exe
+		}
 	}
-	if _, err := os.Stat("/usr/local/bin/nf"); err == nil {
-		return "/usr/local/bin/nf"
+	binName := "nf"
+	if runtime.GOOS == "windows" {
+		binName = "nf.exe"
 	}
-	if len(os.Args) > 0 {
+	if home := userHomeDir(); home != "" {
+		localBin := filepath.Join(home, ".local", "bin", binName)
+		if _, err := os.Stat(localBin); err == nil {
+			return localBin
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat("/usr/local/bin/nf"); err == nil {
+			return "/usr/local/bin/nf"
+		}
+	}
+	if p, err := exec.LookPath(binName); err == nil && p != "" {
+		return p
+	}
+	if len(os.Args) > 0 && os.Args[0] != "" {
 		return os.Args[0]
 	}
-	return "nf"
+	return binName
 }
 
 // installAutostart mirrors installAutostart (pledge.ts:268): generate and
@@ -507,8 +524,9 @@ func installAutostart(cfg pledgeConfig, log func(string)) (map[string]any, error
 	}
 
 	if platform == "darwin" {
-		plistDir := filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents")
-		logDir := filepath.Join(os.Getenv("HOME"), "Library", "Logs")
+		home := userHomeDir()
+		plistDir := filepath.Join(home, "Library", "LaunchAgents")
+		logDir := filepath.Join(home, "Library", "Logs")
 		if err := os.MkdirAll(plistDir, 0o755); err != nil {
 			return nil, err
 		}
@@ -561,7 +579,12 @@ func installAutostart(cfg pledgeConfig, log func(string)) (map[string]any, error
 	}
 
 	if platform == "linux" {
-		unitDir := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
+		unitDir := filepath.Join(nostrfaceConfigDir(), "..", "systemd", "user")
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+			unitDir = filepath.Join(xdg, "systemd", "user")
+		} else if home := userHomeDir(); home != "" {
+			unitDir = filepath.Join(home, ".config", "systemd", "user")
+		}
 		if err := os.MkdirAll(unitDir, 0o755); err != nil {
 			return nil, err
 		}
@@ -629,7 +652,7 @@ func uninstallAutostart(configPath string) []string {
 	removed := []string{}
 	platform := runtime.GOOS
 	if platform == "darwin" {
-		plistPath := filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents", "co.nostrface.seeder.plist")
+		plistPath := filepath.Join(userHomeDir(), "Library", "LaunchAgents", "co.nostrface.seeder.plist")
 		if _, err := os.Stat(plistPath); err == nil {
 			uid := os.Getuid()
 			_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d/co.nostrface.seeder", uid)).Run()
@@ -637,7 +660,11 @@ func uninstallAutostart(configPath string) []string {
 			removed = append(removed, plistPath)
 		}
 	} else if platform == "linux" {
-		unitPath := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user", "nostrface-seeder.service")
+		unitBase := filepath.Join(userHomeDir(), ".config")
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+			unitBase = xdg
+		}
+		unitPath := filepath.Join(unitBase, "systemd", "user", "nostrface-seeder.service")
 		if _, err := os.Stat(unitPath); err == nil {
 			_ = exec.Command("systemctl", "--user", "disable", "--now", "nostrface-seeder.service").Run()
 			_ = os.Remove(unitPath)
@@ -721,18 +748,21 @@ func pledgeWizard(defaults pledgeConfig, freeBytes int64, haveFree bool, localSt
 	dirAns := ask(fmt.Sprintf("  3. Directory to store seeded models [%s]: ", defaults.Dir))
 	dir := defaults.Dir
 	if dirAns != "" {
-		dirAns = strings.Replace(dirAns, "~", os.Getenv("HOME"), 1)
+		dirAns = expandTilde(dirAns)
 		if abs, err := filepath.Abs(dirAns); err == nil {
 			dir = abs
 		}
 	}
 
-	platformLabel := "systemd user service"
-	if runtime.GOOS == "darwin" {
-		platformLabel = "macOS LaunchAgent"
+	autoStart := false
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		platformLabel := "systemd user service"
+		if runtime.GOOS == "darwin" {
+			platformLabel = "macOS LaunchAgent"
+		}
+		bootAns := ask(fmt.Sprintf("  4. Auto-start silently in background on boot (%s)? [Y/n]: ", platformLabel))
+		autoStart = bootAns == "" || strings.HasPrefix(strings.ToLower(bootAns), "y")
 	}
-	bootAns := ask(fmt.Sprintf("  4. Auto-start silently in background on boot (%s)? [Y/n]: ", platformLabel))
-	autoStart := bootAns == "" || strings.HasPrefix(strings.ToLower(bootAns), "y")
 
 	w("\n")
 	return pledgeConfig{

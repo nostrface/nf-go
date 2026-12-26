@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -379,7 +380,7 @@ func TestRunProfileShowAndMutateEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat keyPath: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected keyfile mode 0600, got %o", info.Mode().Perm())
 	}
 }

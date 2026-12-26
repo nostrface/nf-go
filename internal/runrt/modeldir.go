@@ -1,6 +1,7 @@
 package runrt
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,8 +12,32 @@ import (
 // execLookPath is a var so tests could swap it if needed; production uses exec.LookPath.
 var execLookPath = exec.LookPath
 
-// runtimeGOOS returns the platform used for darwin-only fallbacks.
+// runtimeGOOS returns the platform used for OS-specific runtime fallbacks.
 func runtimeGOOS() string { return runtime.GOOS }
+
+// resolveRuntimeBin locates bin in PATH (converting exec.ErrDot relative hits
+// to an absolute path via filepath.Abs) and, on Windows when bin == "ollama",
+// probes %LOCALAPPDATA%\Programs\Ollama\ollama.exe if PATH lookup fails.
+func resolveRuntimeBin(bin, goos string) (string, bool) {
+	p, err := execLookPath(bin)
+	if err == nil {
+		return bin, true
+	}
+	if errors.Is(err, exec.ErrDot) && p != "" {
+		if abs, aerr := filepath.Abs(p); aerr == nil {
+			return abs, true
+		}
+	}
+	if goos == "windows" && (strings.EqualFold(bin, "ollama") || strings.EqualFold(bin, "ollama.exe")) {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			cand := filepath.Join(localAppData, "Programs", "Ollama", "ollama.exe")
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
 
 // DefaultModelCacheDir resolves the local model cache directory for an
 // infohash: $XDG_DATA_HOME/nostrface/models/<infohash>, or
@@ -33,6 +58,12 @@ func ResolveModelCacheDir(infoHashHex string) string {
 }
 
 func userHomeDir() string {
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return h
+	}
+	if h := strings.TrimSpace(os.Getenv("USERPROFILE")); h != "" {
+		return h
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""

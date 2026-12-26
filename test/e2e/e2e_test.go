@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -47,7 +48,11 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	defer os.RemoveAll(tmp)
-	binPath = filepath.Join(tmp, "nostrface")
+	binName := "nostrface"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath = filepath.Join(tmp, binName)
 
 	build := exec.Command("go", "build", "-o", binPath, "./cmd/nf")
 	build.Dir = "../.." // module root relative to test/e2e
@@ -86,7 +91,16 @@ func run(t *testing.T, env map[string]string, args ...string) runResult {
 }
 
 func envSlice(env map[string]string) []string {
-	out := make([]string, 0, len(env))
+	out := make([]string, 0, len(env)+8)
+	if runtime.GOOS == "windows" {
+		for _, k := range []string{"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "USERPROFILE"} {
+			if _, overridden := env[k]; !overridden {
+				if v, ok := os.LookupEnv(k); ok {
+					out = append(out, k+"="+v)
+				}
+			}
+		}
+	}
 	for k, v := range env {
 		out = append(out, k+"="+v)
 	}
@@ -531,15 +545,20 @@ func runTorznabCase(t *testing.T, env map[string]string, extraArgs, wantRelays [
 		t.Errorf("caps XML missing category 2000:\n%s", capsBody)
 	}
 
-	// SIGINT -> clean stop, exit 0 within ~5s.
-	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+	// SIGINT -> clean stop, exit 0 within ~5s (Process.Kill fallback on Windows where SIGINT returns EWINDOWS).
+	if runtime.GOOS == "windows" {
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatalf("killing torznab on windows: %v", err)
+		}
+		killed = true
+	} else if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatalf("sending SIGINT to torznab: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		if err != nil {
+		if err != nil && runtime.GOOS != "windows" {
 			t.Errorf("torznab after SIGINT: exit error %v (want exit 0); stderr=%q", err, stderr.String())
 		}
 	case <-time.After(5 * time.Second):

@@ -169,7 +169,39 @@ func writeCache(path string, c *CacheFile) {
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, path)
+	_ = atomicRename(tmp, path)
+}
+
+func atomicRename(src, dst string) error {
+	clearReadOnly := func(p string) {
+		if st, err := os.Lstat(p); err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().Perm()&0o200 == 0 {
+			_ = os.Chmod(p, st.Mode().Perm()|0o200)
+		}
+	}
+	clearReadOnly(dst)
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if _, serr := os.Lstat(src); errors.Is(serr, os.ErrNotExist) {
+		return err
+	}
+	for _, d := range []time.Duration{
+		25 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+	} {
+		time.Sleep(d)
+		clearReadOnly(dst)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+		if _, serr := os.Lstat(src); errors.Is(serr, os.ErrNotExist) {
+			return err
+		}
+	}
+	return err
 }
 
 func repoForFlavor(flavor string) string {
@@ -290,10 +322,10 @@ func AssetNameFor(goos, goarch string) (string, error) {
 		}
 		return fmt.Sprintf("nf-%s-%s", goos, goarch), nil
 	case "windows":
-		if goarch != "amd64" {
+		if goarch != "amd64" && goarch != "arm64" {
 			return "", fmt.Errorf("unsupported arch %s/%s", goos, goarch)
 		}
-		return "nf-windows-amd64.exe", nil
+		return fmt.Sprintf("nf-windows-%s.exe", goarch), nil
 	default:
 		return "", fmt.Errorf("unsupported OS %s", goos)
 	}
@@ -457,14 +489,22 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (*UpgradeResult, error) {
 	}
 
 	// 3. Atomic swap into place (Windows requires moving running exe aside first).
+	oldPath := execPath + ".old"
+	backedUpOld := false
 	if runtime.GOOS == "windows" {
-		oldPath := execPath + ".old"
 		_ = os.Remove(oldPath)
-		if err := os.Rename(execPath, oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("backup old binary: %w", err)
+		if err := atomicRename(execPath, oldPath); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("backup old binary: %w", err)
+			}
+		} else {
+			backedUpOld = true
 		}
 	}
-	if err := os.Rename(tmpPath, execPath); err != nil {
+	if err := atomicRename(tmpPath, execPath); err != nil {
+		if backedUpOld {
+			_ = os.Rename(oldPath, execPath)
+		}
 		return nil, fmt.Errorf("replace %s: %w", execPath, err)
 	}
 	cleanupTmp = false

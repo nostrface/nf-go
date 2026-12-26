@@ -124,10 +124,10 @@ func CompareTorrentPaths(a, b string) int {
 }
 
 func validatePath(p string) ([]string, error) {
-	parts := strings.Split(p, "/")
-	if p == "" {
+	if p == "" || strings.ContainsAny(p, "\x00\\:") {
 		return nil, fmt.Errorf("hybrid torrent: invalid file path %q", p)
 	}
+	parts := strings.Split(p, "/")
 	for _, c := range parts {
 		if c == "" || c == "." || c == ".." {
 			return nil, fmt.Errorf("hybrid torrent: invalid file path %q", p)
@@ -208,7 +208,7 @@ func CreateHybridTorrent(opts Options) (*Torrent, error) {
 	if err := AssertV2PieceLength(opts.PieceLength); err != nil {
 		return nil, err
 	}
-	if opts.Name == "" || strings.Contains(opts.Name, "/") {
+	if opts.Name == "" || opts.Name == "." || opts.Name == ".." || strings.ContainsAny(opts.Name, "/\\:\x00") {
 		return nil, fmt.Errorf("hybrid torrent: invalid name %q", opts.Name)
 	}
 	if len(opts.Files) == 0 {

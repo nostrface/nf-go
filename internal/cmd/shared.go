@@ -112,6 +112,57 @@ func envWithFallbackOK(names ...string) (string, bool) {
 	return "", false
 }
 
+// userHomeDir resolves the current user's home directory across Unix and
+// Windows, honoring HOME (including test overrides via t.Setenv("HOME", ...))
+// and USERPROFILE before falling back to os.UserHomeDir().
+func userHomeDir() string {
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return h
+	}
+	if h := strings.TrimSpace(os.Getenv("USERPROFILE")); h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+		return h
+	}
+	return ""
+}
+
+// nostrfaceConfigDir resolves the nostrface configuration directory:
+// NF_CONFIG_DIR -> $XDG_CONFIG_HOME/nostrface -> <home>/.config/nostrface ->
+// os.UserConfigDir()/nostrface -> os.TempDir()/nostrface (never CWD-relative).
+func nostrfaceConfigDir() string {
+	if cfgDir := strings.TrimSpace(os.Getenv("NF_CONFIG_DIR")); cfgDir != "" {
+		return cfgDir
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "nostrface")
+	}
+	if home := userHomeDir(); home != "" {
+		return filepath.Join(home, ".config", "nostrface")
+	}
+	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return filepath.Join(dir, "nostrface")
+	}
+	return filepath.Join(os.TempDir(), "nostrface")
+}
+
+// expandTilde expands a leading "~", "~/...", or "~\..." using userHomeDir().
+func expandTilde(p string) string {
+	if p == "~" {
+		if h := userHomeDir(); h != "" {
+			return h
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if h := userHomeDir(); h != "" {
+			return filepath.Join(h, p[2:])
+		}
+	}
+	return p
+}
+
 // ---------------------------------------------------------------------------
 // Trackers (packages/core/src/trackers.ts)
 // ---------------------------------------------------------------------------
@@ -373,8 +424,8 @@ type dirEntry struct {
 }
 
 var skipDirs = map[string]bool{
-	".git":                                 true,
-	filepath.Join(".cache", "huggingface"): true,
+	".git":               true,
+	".cache/huggingface": true,
 }
 
 func walkFiles(root string) ([]dirEntry, error) {
@@ -393,12 +444,17 @@ func walkFiles(root string) ([]dirEntry, error) {
 			}
 			childAbs := filepath.Join(abs, ent.Name())
 			if ent.IsDir() {
-				if skipDirs[childRel] {
+				if skipDirs[childRel] || nostr.ShouldExcludeOAPPath(childRel) {
 					continue
 				}
 				if err := walk(childAbs, childRel); err != nil {
 					return err
 				}
+				continue
+			}
+			if nostr.ShouldExcludeOAPPath(childRel) ||
+				strings.EqualFold(ent.Name(), "thumbs.db") ||
+				strings.EqualFold(ent.Name(), "desktop.ini") {
 				continue
 			}
 			st, err := os.Stat(childAbs) // follows symlinks, like TS stat()

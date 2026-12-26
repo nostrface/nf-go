@@ -98,10 +98,12 @@ type PlanResult struct {
 	InstallHints []string
 }
 
-// DefaultWhich checks PATH availability with exec.LookPath.
+// DefaultWhich checks PATH availability with exec.LookPath (including
+// exec.ErrDot normalization and the Windows %LOCALAPPDATA%\Programs\Ollama
+// fallback).
 func DefaultWhich(bin string) bool {
-	_, err := execLookPath(bin)
-	return err == nil
+	_, ok := resolveRuntimeBin(bin, runtimeGOOS())
+	return ok
 }
 
 // ggufPrefRe is the quantization preference order from run.ts.
@@ -118,21 +120,60 @@ var ggufPrefRe = []*regexp.Regexp{
 var firstSplitRe = regexp.MustCompile(`(?i)-00001-of-\d+\.gguf$`)
 var mmprojRe = regexp.MustCompile(`(?i)mmproj`)
 
-// SafeJoin resolves rel inside dir, rejecting absolute or escaping paths
+func isDOSReservedSegment(seg string) bool {
+	trimmed := strings.TrimRight(seg, ". ")
+	stem := trimmed
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+func isValidRelPath(rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
+		return false
+	}
+	if strings.ContainsAny(rel, "\x00\\:<>\"|?*") {
+		return false
+	}
+	if filepath.IsAbs(rel) {
+		return false
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return false
+		}
+		if isDOSReservedSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// SafeJoin resolves rel inside dir, rejecting absolute, drive/ADS (":"),
+// backslash, null-byte, wildcard, DOS-device, or escaping paths
 // (apps/cli/src/engine/store.ts safeJoin; path.resolve semantics).
 // Returns "" when unsafe.
 func SafeJoin(dir string, rel string) string {
-	var abs string
-	if filepath.IsAbs(rel) {
-		abs = filepath.Clean(rel)
-	} else {
-		abs = filepath.Join(dir, rel)
-	}
-	r, err := filepath.Rel(dir, abs)
-	if err != nil || r == "." || strings.HasPrefix(r, "..") || filepath.IsAbs(r) {
+	if dir == "" || !isValidRelPath(rel) {
 		return ""
 	}
-	return abs
+	cleanDir := filepath.Clean(dir)
+	joined := filepath.Join(cleanDir, filepath.FromSlash(rel))
+	r, err := filepath.Rel(cleanDir, joined)
+	if err != nil || r == "" || r == "." || strings.HasPrefix(r, "..") || filepath.IsAbs(r) {
+		return ""
+	}
+	return joined
 }
 
 // PickGgufFile selects the best GGUF file from a model's file list,
@@ -252,6 +293,15 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 	if goos == "" {
 		goos = runtimeGOOS()
 	}
+	resolveBin := func(bin string) (string, bool) {
+		if opts.WhichFn != nil {
+			if has(bin) {
+				return bin, true
+			}
+			return "", false
+		}
+		return resolveRuntimeBin(bin, goos)
+	}
 
 	ggufRel, err := PickGgufFile(ev.Files, opts.File)
 	if err != nil {
@@ -276,7 +326,7 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 		kind = KindSafetensors
 	}
 
-	makeGgufPlan := func(rt RuntimeName) *RuntimePlan {
+	makeGgufPlan := func(rt RuntimeName, binPath string) *RuntimePlan {
 		if ggufRel == "" {
 			return nil
 		}
@@ -284,11 +334,14 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 		if ggufAbs == "" {
 			return nil
 		}
+		if binPath == "" {
+			binPath = string(rt)
+		}
 		switch rt {
 		case RuntimeLlamaServer:
 			return &RuntimePlan{
 				Runtime:    RuntimeLlamaServer,
-				Bin:        "llama-server",
+				Bin:        binPath,
 				Args:       append([]string{"-m", ggufAbs, "--host", host, "--port", itoa(port)}, extra...),
 				Entrypoint: ggufAbs,
 				Endpoint:   fmt.Sprintf("http://%s:%d/v1", host, port),
@@ -296,7 +349,7 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 		case RuntimeLlamaCLI:
 			return &RuntimePlan{
 				Runtime:    RuntimeLlamaCLI,
-				Bin:        "llama-cli",
+				Bin:        binPath,
 				Args:       append([]string{"-m", ggufAbs, "-cnv"}, extra...),
 				Entrypoint: ggufAbs,
 			}
@@ -304,7 +357,7 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 			slug := ollamaSlug(ev.ModelID, ev.InfoHashHex)
 			return &RuntimePlan{
 				Runtime:             RuntimeOllama,
-				Bin:                 "ollama",
+				Bin:                 binPath,
 				Args:                append([]string{"run", slug}, extra...),
 				Entrypoint:          ggufAbs,
 				OllamaModelName:     slug,
@@ -314,20 +367,26 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 		return nil
 	}
 
-	makeMlxPlan := func() *RuntimePlan {
+	makeMlxPlan := func(binPath string) *RuntimePlan {
+		if binPath == "" {
+			binPath = "mlx_lm.server"
+		}
 		return &RuntimePlan{
 			Runtime:    RuntimeMLXLM,
-			Bin:        "mlx_lm.server",
+			Bin:        binPath,
 			Args:       append([]string{"--model", modelDir, "--host", host, "--port", itoa(port)}, extra...),
 			Entrypoint: modelDir,
 			Endpoint:   fmt.Sprintf("http://%s:%d/v1", host, port),
 		}
 	}
 
-	makeVllmPlan := func() *RuntimePlan {
+	makeVllmPlan := func(binPath string) *RuntimePlan {
+		if binPath == "" {
+			binPath = "vllm"
+		}
 		return &RuntimePlan{
 			Runtime:    RuntimeVLLM,
-			Bin:        "vllm",
+			Bin:        binPath,
 			Args:       append([]string{"serve", modelDir, "--host", host, "--port", itoa(port)}, extra...),
 			Entrypoint: modelDir,
 			Endpoint:   fmt.Sprintf("http://%s:%d/v1", host, port),
@@ -341,20 +400,23 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 				return PlanResult{}, fmt.Errorf("run: --runtime %s requires a GGUF model, but %s has no .gguf files", wanted, ev.ModelID)
 			}
 			rt := RuntimeName(wanted)
-			if !has(string(rt)) {
+			binPath, ok := resolveBin(string(rt))
+			if !ok {
 				return PlanResult{}, fmt.Errorf("run: requested runtime %q was not found in PATH", rt)
 			}
-			return PlanResult{Plan: makeGgufPlan(rt), Kind: kind}, nil
+			return PlanResult{Plan: makeGgufPlan(rt, binPath), Kind: kind}, nil
 		case RuntimeMLXLM:
-			if !has("mlx_lm.server") {
+			binPath, ok := resolveBin("mlx_lm.server")
+			if !ok {
 				return PlanResult{}, fmt.Errorf("run: requested runtime %q was not found in PATH", "mlx_lm.server")
 			}
-			return PlanResult{Plan: makeMlxPlan(), Kind: kind}, nil
+			return PlanResult{Plan: makeMlxPlan(binPath), Kind: kind}, nil
 		case RuntimeVLLM:
-			if !has("vllm") {
+			binPath, ok := resolveBin("vllm")
+			if !ok {
 				return PlanResult{}, fmt.Errorf("run: requested runtime %q was not found in PATH", "vllm")
 			}
-			return PlanResult{Plan: makeVllmPlan(), Kind: kind}, nil
+			return PlanResult{Plan: makeVllmPlan(binPath), Kind: kind}, nil
 		default:
 			return PlanResult{}, fmt.Errorf("run: unknown --runtime %q", wanted)
 		}
@@ -367,22 +429,26 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 			order = []RuntimeName{RuntimeLlamaCLI, RuntimeOllama, RuntimeLlamaServer}
 		}
 		for _, rt := range order {
-			if has(string(rt)) {
-				return PlanResult{Plan: makeGgufPlan(rt), Kind: kind}, nil
+			if binPath, ok := resolveBin(string(rt)); ok {
+				return PlanResult{Plan: makeGgufPlan(rt, binPath), Kind: kind}, nil
 			}
+		}
+		llamaHint := "brew install llama.cpp   # provides llama-server & llama-cli"
+		if goos == "windows" {
+			llamaHint = "winget install ggml.llamacpp   # provides llama-server & llama-cli"
 		}
 		return PlanResult{
 			Kind: kind,
 			InstallHints: []string{
-				"brew install llama.cpp   # provides llama-server & llama-cli",
+				llamaHint,
 				"https://ollama.com/download   # alternative GGUF runtime",
 			},
 		}, nil
 	}
 
 	if kind == KindMLX {
-		if has("mlx_lm.server") {
-			return PlanResult{Plan: makeMlxPlan(), Kind: kind}, nil
+		if binPath, ok := resolveBin("mlx_lm.server"); ok {
+			return PlanResult{Plan: makeMlxPlan(binPath), Kind: kind}, nil
 		}
 		return PlanResult{
 			Kind:         kind,
@@ -391,11 +457,13 @@ func PlanRuntime(ev ModelEvent, modelDir string, opts PlanOptions) (PlanResult, 
 	}
 
 	if kind == KindSafetensors {
-		if has("vllm") {
-			return PlanResult{Plan: makeVllmPlan(), Kind: kind}, nil
+		if binPath, ok := resolveBin("vllm"); ok {
+			return PlanResult{Plan: makeVllmPlan(binPath), Kind: kind}, nil
 		}
-		if goos == "darwin" && has("mlx_lm.server") {
-			return PlanResult{Plan: makeMlxPlan(), Kind: kind}, nil
+		if goos == "darwin" {
+			if binPath, ok := resolveBin("mlx_lm.server"); ok {
+				return PlanResult{Plan: makeMlxPlan(binPath), Kind: kind}, nil
+			}
 		}
 		return PlanResult{
 			Kind: kind,

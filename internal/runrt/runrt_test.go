@@ -3,6 +3,7 @@ package runrt
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -226,7 +227,7 @@ func TestPlanRuntimeAutoDetection(t *testing.T) {
 		}
 	})
 	t.Run("no gguf runtime installed yields hints", func(t *testing.T) {
-		res, err := PlanRuntime(ev, dir, PlanOptions{WhichFn: noBins})
+		res, err := PlanRuntime(ev, dir, PlanOptions{WhichFn: noBins, GOOS: "darwin"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,6 +236,18 @@ func TestPlanRuntimeAutoDetection(t *testing.T) {
 		}
 		if len(res.InstallHints) != 2 || !strings.Contains(res.InstallHints[0], "brew install llama.cpp") {
 			t.Errorf("installHints = %q", res.InstallHints)
+		}
+	})
+	t.Run("no gguf runtime installed on windows yields winget hint", func(t *testing.T) {
+		res, err := PlanRuntime(ev, dir, PlanOptions{WhichFn: noBins, GOOS: "windows"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Plan != nil {
+			t.Fatalf("expected nil plan, got %+v", res.Plan)
+		}
+		if len(res.InstallHints) != 2 || !strings.Contains(res.InstallHints[0], "winget install ggml.llamacpp") {
+			t.Errorf("windows installHints = %q", res.InstallHints)
 		}
 	})
 	t.Run("mlx with nothing installed yields pip hint", func(t *testing.T) {
@@ -382,10 +395,88 @@ func TestSafeJoin(t *testing.T) {
 	if got := SafeJoin("/dir", "sub/model.gguf"); got != filepath.Join("/dir", "sub/model.gguf") {
 		t.Errorf("got %q", got)
 	}
-	for _, bad := range []string{"../escape.gguf", "/abs/path.gguf", "../../etc/passwd"} {
+	badPaths := []string{
+		"",
+		".",
+		"./model.gguf",
+		"sub/./model.gguf",
+		"sub/../escape.gguf",
+		"../escape.gguf",
+		"/abs/path.gguf",
+		"../../etc/passwd",
+		`sub\model.gguf`,
+		"model\x00.gguf",
+		"C:model.gguf",
+		"model.gguf:Zone.Identifier",
+		"sub/model.gguf:$DATA",
+		"bad<name.gguf",
+		"bad>name.gguf",
+		`bad"name.gguf`,
+		"bad|name.gguf",
+		"bad?name.gguf",
+		"bad*name.gguf",
+		"CON",
+		"PRN",
+		"AUX",
+		"NUL",
+		"NUL.gguf",
+		"sub/con.txt",
+		"COM1",
+		"COM9.gguf",
+		"LPT1",
+		"LPT9.bin",
+	}
+	for _, bad := range badPaths {
 		if got := SafeJoin("/dir", bad); got != "" {
 			t.Errorf("SafeJoin(/dir, %q) = %q, want empty", bad, got)
 		}
+	}
+}
+
+func TestResolveRuntimeBinErrDotAndWindowsOllamaFallback(t *testing.T) {
+	ev := ggufEvent()
+	dir := t.TempDir()
+
+	// 1. exec.ErrDot is normalized to an absolute path via filepath.Abs.
+	origLook := execLookPath
+	t.Cleanup(func() { execLookPath = origLook })
+
+	tmpExe := filepath.Join(dir, "llama-server.exe")
+	execLookPath = func(file string) (string, error) {
+		if file == "llama-server" {
+			return tmpExe, exec.ErrDot
+		}
+		return "", exec.ErrNotFound
+	}
+	res, err := PlanRuntime(ev, dir, PlanOptions{GOOS: "windows"})
+	if err != nil {
+		t.Fatalf("PlanRuntime ErrDot: %v", err)
+	}
+	wantAbs, _ := filepath.Abs(tmpExe)
+	if res.Plan == nil || res.Plan.Bin != wantAbs {
+		t.Fatalf("expected ErrDot binary resolved to %q, got %+v", wantAbs, res.Plan)
+	}
+
+	// 2. Windows %LOCALAPPDATA%\Programs\Ollama\ollama.exe fallback when not in PATH.
+	localAppData := t.TempDir()
+	ollamaExe := filepath.Join(localAppData, "Programs", "Ollama", "ollama.exe")
+	if err := os.MkdirAll(filepath.Dir(ollamaExe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ollamaExe, []byte("fake-ollama"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOCALAPPDATA", localAppData)
+	execLookPath = func(string) (string, error) {
+		return "", exec.ErrNotFound
+	}
+
+	res2, err := PlanRuntime(ev, dir, PlanOptions{GOOS: "windows"})
+	if err != nil {
+		t.Fatalf("PlanRuntime Windows Ollama fallback: %v", err)
+	}
+	if res2.Plan == nil || res2.Plan.Runtime != RuntimeOllama || res2.Plan.Bin != ollamaExe {
+		t.Fatalf("expected Windows LOCALAPPDATA ollama.exe plan (%q), got %+v", ollamaExe, res2.Plan)
 	}
 }
 
@@ -407,7 +498,7 @@ func TestDefaultModelCacheDir(t *testing.T) {
 	})
 	t.Run("infohash lowercased", func(t *testing.T) {
 		got := DefaultModelCacheDir("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "/xdg", "/home/u")
-		if !strings.HasSuffix(got, "models/ffffffffffffffffffffffffffffffffffffffff") {
+		if !strings.HasSuffix(filepath.ToSlash(got), "models/ffffffffffffffffffffffffffffffffffffffff") {
 			t.Errorf("got %q", got)
 		}
 	})
@@ -482,7 +573,7 @@ func TestDryRunOutput(t *testing.T) {
 		}
 	})
 	t.Run("no runtime found: null command/endpoint + hints", func(t *testing.T) {
-		res, err := PlanRuntime(ev, dir, PlanOptions{WhichFn: noBins})
+		res, err := PlanRuntime(ev, dir, PlanOptions{WhichFn: noBins, GOOS: "darwin"})
 		if err != nil {
 			t.Fatal(err)
 		}

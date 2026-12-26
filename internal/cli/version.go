@@ -1,7 +1,7 @@
 package cli
 
 // Version is the semantic version of this nf binary (overridden via -ldflags on tagged releases).
-var Version = "0.7.1"
+var Version = "0.7.2"
 
 // Flavor identifies the CLI implementation ("go").
 const Flavor = "go"

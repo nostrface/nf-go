@@ -202,6 +202,7 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 	}
 
 	p := plan.Plan
+	execBin := resolveExecBin(p.Bin)
 	if p.Runtime == runrt.RuntimeOllama && p.OllamaModelfilePath != "" && p.OllamaModelName != "" {
 		if strings.ContainsAny(p.Entrypoint, "\r\n\x00") {
 			return 0, fmt.Errorf("run: refusing unsafe entrypoint containing control characters for Ollama Modelfile")
@@ -210,7 +211,7 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 		if err := os.WriteFile(p.OllamaModelfilePath, []byte("FROM "+escapedEntrypoint+"\n"), 0o644); err != nil {
 			return 0, err
 		}
-		cmd := exec.Command("ollama", "create", p.OllamaModelName, "-f", p.OllamaModelfilePath)
+		cmd := exec.Command(execBin, "create", p.OllamaModelName, "-f", p.OllamaModelfilePath)
 		cmd.Dir = modelDir
 		if err := cmd.Run(); err != nil {
 			rc := exitCode(err)
@@ -245,7 +246,7 @@ func runRun(a *cli.ParsedArgs) (int, error) {
 	}{true, true, cached, ev.ModelID, ev.InfoHashHex, modelDir, p.Runtime, p.Entrypoint, endpoint, command})
 
 	// Launch the runtime with stdio inherited.
-	cmd := exec.Command(p.Bin, p.Args...)
+	cmd := exec.Command(execBin, p.Args...)
 	cmd.Dir = modelDir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -415,6 +416,15 @@ func runrtFileEntries(files []nostr.ParsedModelFile) []runrt.FileEntry {
 		out = append(out, runrt.FileEntry{Name: f.Name, Size: f.Size})
 	}
 	return out
+}
+
+func resolveExecBin(bin string) string {
+	if p, err := exec.LookPath(bin); errors.Is(err, exec.ErrDot) && p != "" {
+		if abs, aerr := filepath.Abs(p); aerr == nil {
+			return abs
+		}
+	}
+	return bin
 }
 
 func exitCode(err error) int {

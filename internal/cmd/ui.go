@@ -510,6 +510,9 @@ func (u *uiState) stopRunner() bool {
 	if h == nil || h.cmd == nil || h.cmd.Process == nil {
 		return false
 	}
+	if runtime.GOOS == "windows" && h.cmd.Process.Pid > 0 {
+		_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(h.cmd.Process.Pid)).Run()
+	}
 	_ = h.cmd.Process.Kill()
 	select {
 	case <-h.done:
@@ -927,7 +930,7 @@ func openBrowserURL(url string) {
 	case "linux":
 		_ = exec.Command("xdg-open", url).Start()
 	case "windows":
-		_ = exec.Command("cmd", "/C", "start", url).Start()
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	}
 }
 
@@ -1083,13 +1086,15 @@ func discoverOllamaModels(roots []scanRoot, matchedHashes map[string]bool) []map
 }
 
 func findOllamaBlobBySHA(roots []scanRoot, sha string) string {
-	wantDash := "sha256-" + sha
-	wantColon := "sha256:" + sha
+	cands := []string{"sha256-" + sha}
+	if runtime.GOOS != "windows" {
+		cands = append(cands, "sha256:"+sha)
+	}
 	for _, r := range roots {
 		if r.Kind != storeOllama {
 			continue
 		}
-		for _, cand := range []string{wantDash, wantColon} {
+		for _, cand := range cands {
 			p := filepath.Join(r.Dir, cand)
 			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 				return p
@@ -1100,10 +1105,21 @@ func findOllamaBlobBySHA(roots []scanRoot, sha string) string {
 }
 
 func createSymlinkOrHardlink(src, dst string) error {
-	if err := os.Symlink(src, dst); err == nil {
+	symErr := os.Symlink(src, dst)
+	if symErr == nil {
 		return nil
 	}
-	return os.Link(src, dst)
+	linkErr := os.Link(src, dst)
+	if linkErr == nil {
+		return nil
+	}
+	if runtime.GOOS == "windows" {
+		return fmt.Errorf(
+			"failed to stage %s -> %s (symlink: %v; hardlink: %v): pass --staging-dir on the same drive as your model store or enable Windows Developer Mode for cross-drive symlinks",
+			dst, src, symErr, linkErr,
+		)
+	}
+	return symErr
 }
 
 func isValidPublishModelID(id string) bool {
@@ -2224,10 +2240,7 @@ func (u *uiState) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	u.stopRunner()
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		exe = "nf"
-	}
+	exe := resolveNfBinary()
 	cfg := u.loadUIPledgeConfig()
 	args := []string{"run", modelID, "--runtime", rt, "--port", strconv.Itoa(port), "--dir", cfg.Dir}
 	for _, rl := range u.currentRelays() {

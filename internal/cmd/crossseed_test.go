@@ -59,6 +59,8 @@ func isolateCrossSeedEnv(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("NF_CONFIG_DIR", "")
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
 	for _, k := range []string{"HF_HUB_CACHE", "HF_HOME", "OLLAMA_MODELS", "MODELSCOPE_CACHE"} {
@@ -167,10 +169,18 @@ func TestCrossSeedLiveSeedingNonDaemon(t *testing.T) {
 	if item["status"] != "seeding" {
 		t.Fatalf("expected staged status=seeding, got %v", item)
 	}
-	// the staging tree must contain a symlink for the matched file and a cached .nostrface.torrent
+	// the staging tree must contain a symlink (or hardlink fallback) for the matched file and a cached .nostrface.torrent
 	link := filepath.Join(staging, hash, "model.gguf")
-	if fi, lerr := os.Lstat(link); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("expected staged symlink at %s: %v", link, lerr)
+	origFi, oerr := os.Stat(abs)
+	if oerr != nil {
+		t.Fatalf("stat source %s: %v", abs, oerr)
+	}
+	fi, lerr := os.Lstat(link)
+	if lerr != nil {
+		t.Fatalf("expected staged link at %s: %v", link, lerr)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 && !(fi.Mode().IsRegular() && os.SameFile(fi, origFi)) {
+		t.Fatalf("expected staged symlink or hardlink at %s, mode=%v", link, fi.Mode())
 	}
 	if _, serr := os.Stat(filepath.Join(staging, hash, ".nostrface.torrent")); serr != nil {
 		t.Fatalf("expected cached .nostrface.torrent: %v", serr)
@@ -505,5 +515,69 @@ func TestCrossSeedOpenAgentsScanMatch(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("openagents store missing from scan.rootsScanned: %v", roots)
+	}
+}
+
+func TestCrossSeedEqualSizeDistinctFilesAndHardlinkRescan(t *testing.T) {
+	isolateCrossSeedEnv(t)
+	storeDir := t.TempDir()
+
+	// C-1 regression: multiple distinct files with the EXACT same byte size
+	// must get distinct fileDevInoKey values so scanLocalStoresForHashes hashes
+	// all of them rather than skipping files 2..N as "already visited".
+	c1 := []byte("equal-length-payload-one-1111111")
+	c2 := []byte("equal-length-payload-two-2222222")
+	c3 := []byte("equal-length-payload-thr-3333333")
+	if len(c1) != len(c2) || len(c2) != len(c3) {
+		t.Fatal("fixture lengths must match")
+	}
+	p1 := filepath.Join(storeDir, "a.bin")
+	p2 := filepath.Join(storeDir, "b.bin")
+	p3 := filepath.Join(storeDir, "c.bin")
+	for p, b := range map[string][]byte{p1: c1, p2: c2, p3: c3} {
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d1, d2, d3 := digestOf(t, c1), digestOf(t, c2), digestOf(t, c3)
+	rawEv := modelEventWithFiles(t, "acme/equal-size-shards", strings.Repeat("d", 40), []nostr.ModelFile{
+		{Name: "a.bin", Size: int64(len(c1)), SHA256: d1},
+		{Name: "b.bin", Size: int64(len(c2)), SHA256: d2},
+		{Name: "c.bin", Size: int64(len(c3)), SHA256: d3},
+	})
+	parsedEv, err := nostr.ParseModelEvent(rawEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	byHash, summary := scanLocalStoresForHashes([]scanRoot{{storeCustom, storeDir}}, []*nostr.ParsedModelEvent{parsedEv}, map[string]string{})
+	if summary.FilesSizeMatched != 3 || summary.FilesHashed != 3 || len(byHash) != 3 {
+		t.Fatalf("expected all 3 equal-sized files hashed and matched, got summary=%+v matched=%d", summary, len(byHash))
+	}
+
+	// H-3 regression: when staging already contains a hardlink (os.Link) to the
+	// exact same underlying file (Windows without Developer Mode), rescanning
+	// must allow os.SameFile(lst, localStat) instead of refusing to overwrite.
+	stagingRoot := t.TempDir()
+	swarmDir := filepath.Join(stagingRoot, strings.ToLower(parsedEv.InfoHashHex))
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(p1, filepath.Join(swarmDir, "a.bin")); err != nil {
+		t.Fatalf("os.Link setup: %v", err)
+	}
+	gotDir, err := stageCrossSeedSymlinks(stagingRoot, parsedEv, byHash)
+	if err != nil || gotDir != swarmDir {
+		t.Fatalf("stageCrossSeedSymlinks should accept existing os.SameFile hardlink: dir=%q err=%v", gotDir, err)
+	}
+
+	// Unrelated regular file at staging target MUST still be rejected.
+	unrelated := filepath.Join(swarmDir, "b.bin")
+	_ = os.Remove(unrelated)
+	if err := os.WriteFile(unrelated, []byte("unrelated regular file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageCrossSeedSymlinks(stagingRoot, parsedEv, byHash); err == nil || !strings.Contains(err.Error(), "refusing to overwrite non-symlink") {
+		t.Fatalf("expected refusing to overwrite non-symlink for unrelated file, got %v", err)
 	}
 }

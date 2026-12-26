@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/nostrface/nf-go/internal/cli"
+	"github.com/nostrface/nf-go/internal/download"
 	"github.com/nostrface/nf-go/internal/nostr"
 )
 
@@ -806,9 +807,9 @@ func runPatchApply(opts patchApplyOpts, w io.Writer) (int, error) {
 			if matched == "" {
 				return 0, fmt.Errorf("patch apply: layer %q not found in model.safetensors.index.json", r1.Layer)
 			}
-			shardPath = filepath.Join(modelResolved, matched)
-			relCheck, relErr := filepath.Rel(modelResolved, shardPath)
-			if relErr != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+			var safeOK bool
+			shardPath, safeOK = download.SafeJoin(modelResolved, matched)
+			if !safeOK {
 				return 0, fmt.Errorf("patch apply: invalid shard path %q in model.safetensors.index.json", matched)
 			}
 		} else {

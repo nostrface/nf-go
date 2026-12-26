@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -190,8 +191,10 @@ func TestUINKeyLifecycleAndScalarValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat nkey: %v", err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 permissions on nkey, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 permissions on nkey, got %o", perm)
+		}
 	}
 
 	// 2. Export
@@ -505,5 +508,17 @@ func TestCompactCatalogIndexV2ParsingAndFallback(t *testing.T) {
 	diskItems := ui.loadStatsArchivesLocalOnly()
 	if len(diskItems) != 1 || asString(diskItems[0]["modelId"]) != "deepseek-ai/DeepSeek-V4.1-Flash-1214" || asInt64(diskItems[0]["filesCount"]) != 128 {
 		t.Fatalf("expected compact v2 disk cache reload, got %+v", diskItems)
+	}
+}
+
+func TestHFEndpointUsageByOS(t *testing.T) {
+	if got := hfEndpointUsage("http://127.0.0.1:8765", "linux"); got != "export HF_ENDPOINT=http://127.0.0.1:8765" {
+		t.Fatalf("linux usage = %q", got)
+	}
+	if got := hfEndpointUsage("http://127.0.0.1:8765", "darwin"); got != "export HF_ENDPOINT=http://127.0.0.1:8765" {
+		t.Fatalf("darwin usage = %q", got)
+	}
+	if got := hfEndpointUsage("http://127.0.0.1:8765", "windows"); got != `$env:HF_ENDPOINT="http://127.0.0.1:8765"` {
+		t.Fatalf("windows usage = %q", got)
 	}
 }

@@ -22,6 +22,8 @@ func isolatePledgeEnv(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("NF_CONFIG_DIR", "")
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
 	return tmp
@@ -240,5 +242,81 @@ func TestFmtSizeReference(t *testing.T) {
 		if got := fmtSize(c.in); got != c.want {
 			t.Errorf("fmtSize(%d) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestWindowsHomeConfigAndWalkFilesExclusions(t *testing.T) {
+	// C-2: native Windows shell where HOME is unset and USERPROFILE is set.
+	winProfile := t.TempDir()
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", winProfile)
+	t.Setenv("NF_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	if got := userHomeDir(); got != winProfile {
+		t.Fatalf("userHomeDir() with USERPROFILE only = %q, want %q", got, winProfile)
+	}
+	wantCfg := filepath.Join(winProfile, ".config", "nostrface", "seeder.json")
+	if got := pledgeConfigPath(); got != wantCfg {
+		t.Fatalf("pledgeConfigPath() = %q, want %q", got, wantCfg)
+	}
+	wantSeeded := filepath.Join(winProfile, ".local", "share", "nostrface", "seeded")
+	if got := pledgeDefaultDir(); got != wantSeeded {
+		t.Fatalf("pledgeDefaultDir() = %q, want %q", got, wantSeeded)
+	}
+	if got := expandTilde("~/models"); got != filepath.Join(winProfile, "models") {
+		t.Fatalf("expandTilde(~/models) = %q", got)
+	}
+	if got := expandTilde(`~\models`); got != filepath.Join(winProfile, "models") {
+		t.Fatalf("expandTilde(~\\models) = %q", got)
+	}
+	// Must NOT corrupt Windows 8.3 short paths containing '~' in the middle.
+	if got := expandTilde(`C:\PROGRA~1\models`); got != `C:\PROGRA~1\models` {
+		t.Fatalf("expandTilde corrupted 8.3 path: %q", got)
+	}
+
+	// Explicit NF_CONFIG_DIR wins over XDG_CONFIG_HOME and HOME/USERPROFILE.
+	customCfg := filepath.Join(t.TempDir(), "nf-cfg")
+	t.Setenv("NF_CONFIG_DIR", customCfg)
+	if got := pledgeConfigPath(); got != filepath.Join(customCfg, "seeder.json") {
+		t.Fatalf("NF_CONFIG_DIR pledgeConfigPath() = %q", got)
+	}
+
+	// C-3: walkFiles preserves .gitattributes while skipping .cache/huggingface,
+	// Thumbs.db, desktop.ini, .DS_Store, and .git across platforms.
+	root := t.TempDir()
+	mustWrite := func(rel string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(".gitattributes")
+	mustWrite("model.safetensors")
+	mustWrite("sub/config.json")
+	mustWrite(".cache/huggingface/download/meta.lock")
+	mustWrite(".cache/huggingface/x.bin")
+	mustWrite(".git/HEAD")
+	mustWrite("Thumbs.db")
+	mustWrite("sub/thumbs.db")
+	mustWrite("desktop.ini")
+	mustWrite("sub/Desktop.ini")
+	mustWrite(".DS_Store")
+
+	entries, err := walkFiles(root)
+	if err != nil {
+		t.Fatalf("walkFiles: %v", err)
+	}
+	var gotRels []string
+	for _, e := range entries {
+		gotRels = append(gotRels, e.rel)
+	}
+	wantRels := ".gitattributes,model.safetensors,sub/config.json"
+	if strings.Join(gotRels, ",") != wantRels {
+		t.Fatalf("walkFiles entries = %v, want [%s]", gotRels, wantRels)
 	}
 }
