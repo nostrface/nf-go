@@ -87,6 +87,56 @@ func TestMainHelpAndPerCommandHelp(t *testing.T) {
 			t.Fatalf("%v: expected profile help, got %q", argv, out)
 		}
 	}
+	for _, tc := range []struct {
+		argv []string
+		want []string
+	}{
+		{[]string{"pull", "--help"}, []string{"nf pull —", "Usage:", "--dir <path>"}},
+		{[]string{"pull", "-h"}, []string{"nf pull —", "Usage:", "--no-p2p"}},
+		{[]string{"search", "--help"}, []string{"nf search —", "Usage:", "--limit <n>"}},
+		{[]string{"help", "seed"}, []string{"nf seed —", "Usage:", "--id <org/model>"}},
+	} {
+		code, err, out, stderr := runMain(t, tc.argv...)
+		if err != nil || code != 0 {
+			t.Fatalf("%v: code=%d err=%v", tc.argv, code, err)
+		}
+		if stderr != "" {
+			t.Fatalf("%v: expected empty stderr, got %q", tc.argv, stderr)
+		}
+		if strings.HasPrefix(strings.TrimSpace(out), "{") {
+			t.Fatalf("%v: help must be plain text, not JSON: %q", tc.argv, out)
+		}
+		for _, sub := range tc.want {
+			if !strings.Contains(out, sub) {
+				t.Fatalf("%v: expected %q in help output, got %q", tc.argv, sub, out)
+			}
+		}
+	}
+
+	// `--` passthrough stops help flag scanning so `nf run model -- --help`
+	// dispatches to `run` rather than printing `nf run` help.
+	if IsHelpInvocation([]string{"run", "org/model", "--", "--help"}) {
+		t.Fatal("IsHelpInvocation must ignore --help after -- passthrough separator")
+	}
+
+	// `nf --version` dispatches to the version hook cleanly.
+	oldHook := Hooks["version"]
+	var calledVersion bool
+	Hooks["version"] = func(_ *ParsedArgs) (int, error) {
+		calledVersion = true
+		return 0, nil
+	}
+	t.Cleanup(func() {
+		if oldHook == nil {
+			delete(Hooks, "version")
+		} else {
+			Hooks["version"] = oldHook
+		}
+	})
+	code, err, _, _ := runMain(t, "--version")
+	if err != nil || code != 0 || !calledVersion {
+		t.Fatalf("--version: code=%d err=%v called=%v", code, err, calledVersion)
+	}
 }
 
 func TestMainValidationErrors(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 // 32-byte digest (0x20).
 const BtmhSHA256Prefix = "1220"
 
-var v1HexRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var v1HexRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 var v2HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var schemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.\-]*://`)
 
@@ -97,7 +97,7 @@ func ParseMagnet(uri string) (*ParsedMagnet, error) {
 	for _, xt := range xts {
 		if strings.HasPrefix(xt, "urn:btih:") {
 			hexStr := xt[len("urn:btih:"):]
-			if !regexp.MustCompile(`^[0-9a-fA-F]{40}$`).MatchString(hexStr) {
+			if !v1HexRe.MatchString(hexStr) {
 				return nil, errors.New("parseMagnet: invalid infohash (expected 40 hex chars)")
 			}
 			if infoHashV1 == "" {

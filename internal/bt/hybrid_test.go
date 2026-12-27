@@ -305,8 +305,17 @@ func TestHybridValidation(t *testing.T) {
 		{"duplicate path", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
 			{Path: "a", Data: []byte("x")}, {Path: "a", Data: []byte("y")},
 		}}},
+		{"duplicate nested path", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
+			{Path: "dir/sub/a.bin", Data: []byte("x")}, {Path: "dir/sub/a.bin", Data: []byte("y")},
+		}}},
 		{"file and dir conflict", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
 			{Path: "a", Data: []byte("x")}, {Path: "a/b", Data: []byte("y")},
+		}}},
+		{"file and dir conflict reverse order", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
+			{Path: "a/b/c", Data: []byte("y")}, {Path: "a", Data: []byte("x")},
+		}}},
+		{"deep file and dir conflict", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
+			{Path: "dir/sub/file.bin", Data: []byte("y")}, {Path: "dir/sub", Data: []byte("x")},
 		}}},
 		{"invalid path", Options{Name: "n", PieceLength: 16384, Files: []FileSource{
 			{Path: "../escape", Data: []byte("x")},
@@ -325,6 +334,20 @@ func TestHybridValidation(t *testing.T) {
 		if _, err := CreateHybridTorrent(c.opts); err == nil {
 			t.Errorf("%s: expected error", c.name)
 		}
+	}
+
+	// Non-colliding sibling prefixes ("a" and "a-b/file.bin", "a/x" and "a-b") must be accepted.
+	if _, err := CreateHybridTorrent(Options{
+		Name:             "siblings",
+		PieceLength:      16384,
+		OmitCreationDate: true,
+		Files: []FileSource{
+			{Path: "a", Data: []byte("1"), Size: 1},
+			{Path: "a-b", Data: []byte("2"), Size: 1},
+			{Path: "a_dir/sub/f.bin", Data: []byte("3"), Size: 1},
+		},
+	}); err != nil {
+		t.Errorf("non-colliding sibling prefixes should succeed: %v", err)
 	}
 }
 

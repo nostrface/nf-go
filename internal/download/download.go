@@ -30,7 +30,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -119,6 +121,10 @@ type Options struct {
 	ProgressLabel string
 	// ProgressInterval overrides the periodic progress cadence (0 = 5s).
 	ProgressInterval time.Duration
+	// AllowLoopback permits loopback WebSeed URLs (127.0.0.1, ::1, localhost)
+	// for local testing. Non-loopback private/link-local/metadata addresses,
+	// non-HTTP(S) schemes, and embedded userinfo remain blocked.
+	AllowLoopback bool
 }
 
 // HFTokenFromEnv returns the HF token used for gated repos
@@ -156,6 +162,112 @@ func progressDisabledByEnv() bool {
 // hfHosts are the only hosts that receive the Authorization header.
 var hfHosts = map[string]bool{"huggingface.co": true, "hf.co": true}
 
+var (
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix     = netip.MustParsePrefix("0.0.0.0/8")
+	benchmarkPrefix   = netip.MustParsePrefix("198.18.0.0/15")
+	ipv6DiscardPrefix = netip.MustParsePrefix("100::/64")
+)
+
+func allowLoopbackWebSeeds(opts Options) bool {
+	if opts.AllowLoopback {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("NF_ALLOW_LOOPBACK_WEBSEEDS")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func validateWebSeedAddr(addr netip.Addr, allowLoopback bool) error {
+	if !addr.IsValid() {
+		return errors.New("webseed URL blocked: invalid IP address")
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		if allowLoopback {
+			return nil
+		}
+		return fmt.Errorf("webseed URL blocked: loopback IP %s", addr)
+	}
+	if addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsPrivate() ||
+		addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		cgnatPrefix.Contains(addr) ||
+		thisNetPrefix.Contains(addr) ||
+		benchmarkPrefix.Contains(addr) ||
+		ipv6DiscardPrefix.Contains(addr) {
+		return fmt.Errorf("webseed URL blocked: non-public IP %s", addr)
+	}
+	return nil
+}
+
+// ValidateWebSeedURL validates a WebSeed URL against SSRF before fetching:
+// only http:// and https:// schemes are allowed, embedded userinfo is
+// forbidden, localhost / .local / .internal hosts are blocked, and loopback,
+// private, link-local, unspecified, or reserved IP literals are rejected.
+// When allowLoopback is true (via Options.AllowLoopback or
+// NF_ALLOW_LOOPBACK_WEBSEEDS=1), loopback hosts/IPs are permitted while all
+// other restrictions stay enforced.
+func ValidateWebSeedURL(rawURL string, allowLoopback bool) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("webseed URL blocked: invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("webseed URL blocked: unsupported scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("webseed URL blocked: embedded userinfo is forbidden")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("webseed URL blocked: missing host")
+	}
+	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	if lowerHost == "" {
+		return errors.New("webseed URL blocked: missing host")
+	}
+	if addr, err := netip.ParseAddr(lowerHost); err == nil {
+		return validateWebSeedAddr(addr, allowLoopback)
+	}
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
+		if allowLoopback {
+			return nil
+		}
+		return fmt.Errorf("webseed URL blocked: loopback host %q", host)
+	}
+	if lowerHost == "local" || strings.HasSuffix(lowerHost, ".local") ||
+		lowerHost == "internal" || strings.HasSuffix(lowerHost, ".internal") {
+		return fmt.Errorf("webseed URL blocked: private/internal host %q", host)
+	}
+	return nil
+}
+
+func proxyHostPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func authHeadersFor(rawURL, token string) http.Header {
 	h := http.Header{}
 	if token == "" {
@@ -175,11 +287,82 @@ func authHeadersFor(rawURL, token string) http.Header {
 	return h
 }
 
-func clientWithSafeRedirects(base *http.Client) *http.Client {
+func clientWithSafeRedirects(base *http.Client, allowLoopback bool) (*http.Client, func()) {
 	if base == nil {
 		base = http.DefaultClient
 	}
 	clone := *base
+	cleanup := func() {}
+
+	var baseTr *http.Transport
+	if base.Transport == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			baseTr = dt
+		}
+	} else if tr, ok := base.Transport.(*http.Transport); ok {
+		baseTr = tr
+	}
+	if baseTr != nil {
+		tr := baseTr.Clone()
+		var proxyAddrs sync.Map
+		origProxy := tr.Proxy
+		if origProxy != nil {
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				pu, err := origProxy(req)
+				if err == nil && pu != nil {
+					if hp := proxyHostPort(pu); hp != "" {
+						proxyAddrs.Store(hp, struct{}{})
+					}
+				}
+				return pu, err
+			}
+		}
+		origDial := tr.DialContext
+		if origDial == nil {
+			d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+			origDial = d.DialContext
+		}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if _, isProxy := proxyAddrs.Load(addr); isProxy {
+				return origDial(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("webseed dial blocked: invalid address %q: %w", addr, err)
+			}
+			lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
+			if ip, err := netip.ParseAddr(lowerHost); err == nil {
+				if verr := validateWebSeedAddr(ip, allowLoopback); verr != nil {
+					return nil, verr
+				}
+				return origDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("webseed dial blocked: no IPs resolved for %q", host)
+			}
+			for _, ip := range ips {
+				if verr := validateWebSeedAddr(ip, allowLoopback); verr != nil {
+					return nil, fmt.Errorf("%w (resolved from %q)", verr, host)
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, derr := origDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
+		}
+		clone.Transport = tr
+		cleanup = tr.CloseIdleConnections
+	}
+
 	origCheck := base.CheckRedirect
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if origCheck != nil {
@@ -189,13 +372,19 @@ func clientWithSafeRedirects(base *http.Client) *http.Client {
 		} else if len(via) >= 10 {
 			return fmt.Errorf("stopped after 10 redirects")
 		}
+		if req.URL == nil {
+			return errors.New("webseed redirect blocked: missing URL")
+		}
+		if err := ValidateWebSeedURL(req.URL.String(), allowLoopback); err != nil {
+			return fmt.Errorf("redirect %w", err)
+		}
 		// Never forward Authorization to a non-HF or non-HTTPS redirect hop.
-		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil || !hfHosts[strings.ToLower(req.URL.Hostname())] {
+		if !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil || !hfHosts[strings.ToLower(req.URL.Hostname())] {
 			req.Header.Del("Authorization")
 		}
 		return nil
 	}
-	return &clone
+	return &clone, cleanup
 }
 
 // encodeURIComponent percent-encodes a single path segment the same way
@@ -704,7 +893,12 @@ func fetchAndWriteChunk(
 // destPath+".part" with `Range: bytes=<n>-`), hashes the bytes with SHA-256,
 // and returns the verification status against expectedSha256.
 func DownloadFile(ctx context.Context, rawURL, destPath, expectedSha256 string, opts Options) (status string, size int64, err error) {
-	client := clientWithSafeRedirects(opts.Client)
+	allowLoopback := allowLoopbackWebSeeds(opts)
+	if err := ValidateWebSeedURL(rawURL, allowLoopback); err != nil {
+		return "", 0, err
+	}
+	client, cleanup := clientWithSafeRedirects(opts.Client, allowLoopback)
+	defer cleanup()
 	token := opts.HFToken
 	if token == "" {
 		token = HFTokenFromEnv()

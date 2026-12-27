@@ -86,7 +86,7 @@ func TestDownloadFileVerified(t *testing.T) {
 
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "model.gguf")
-	st, size, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", dest, sha256Hex(body), Options{})
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", dest, sha256Hex(body), Options{AllowLoopback: true})
 	if err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestDownloadFileTampered(t *testing.T) {
 	defer srv.Close()
 
 	dest := filepath.Join(t.TempDir(), "model.gguf")
-	st, _, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", dest, sha256Hex([]byte("expected-bytes")), Options{})
+	st, _, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", dest, sha256Hex([]byte("expected-bytes")), Options{AllowLoopback: true})
 	if err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestDownloadFileRangeResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, size, err := DownloadFile(context.Background(), srv.URL+"/model.bin", dest, sha256Hex(full), Options{})
+	st, size, err := DownloadFile(context.Background(), srv.URL+"/model.bin", dest, sha256Hex(full), Options{AllowLoopback: true})
 	if err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestDownloadFileMissing(t *testing.T) {
 	results := DownloadModelFiles(context.Background(),
 		[]File{{Name: "model.gguf", Size: 10, Sha256: sha256Hex([]byte("x"))}},
 		[]WebSeed{{URL: srv.URL + "/", Flat: true}},
-		t.TempDir(), Options{})
+		t.TempDir(), Options{AllowLoopback: true})
 	if len(results) != 1 {
 		t.Fatalf("want 1 result, got %d", len(results))
 	}
@@ -345,7 +345,7 @@ func TestDownloadModelFilesNoSourceField(t *testing.T) {
 			{Name: "model.gguf", Size: int64(len(body)), Sha256: sha256Hex(body)},
 			{Name: "gone.bin", Size: 3, Sha256: sha256Hex([]byte("other"))},
 		},
-		[]WebSeed{{URL: srv.URL, Flat: true}}, t.TempDir(), Options{})
+		[]WebSeed{{URL: srv.URL, Flat: true}}, t.TempDir(), Options{AllowLoopback: true})
 	if results[0].Status != StatusVerified {
 		t.Fatalf("status = %s, want verified (%+v)", results[0].Status, results[0])
 	}
@@ -386,7 +386,7 @@ func TestDownloadFileTokenNotSentToForeignHost(t *testing.T) {
 	defer srv.Close()
 
 	dest := filepath.Join(t.TempDir(), "f.bin")
-	if _, _, err := DownloadFile(context.Background(), srv.URL+"/f.bin", dest, sha256Hex([]byte("payload")), Options{HFToken: "secret"}); err != nil {
+	if _, _, err := DownloadFile(context.Background(), srv.URL+"/f.bin", dest, sha256Hex([]byte("payload")), Options{HFToken: "secret", AllowLoopback: true}); err != nil {
 		t.Fatalf("DownloadFile: %v", err)
 	}
 	if sawAuth {
@@ -413,7 +413,7 @@ func TestDownloadModelFilesTamperedMirrorFailoverAndCleanup(t *testing.T) {
 			{URL: evilSrv.URL + "/", Flat: true},
 			{URL: goodSrv.URL + "/", Flat: true},
 		},
-		dir1, Options{})
+		dir1, Options{AllowLoopback: true})
 	if len(res1) != 1 || res1[0].Status != StatusVerified {
 		t.Fatalf("expected failover to good mirror, got %+v", res1)
 	}
@@ -427,7 +427,7 @@ func TestDownloadModelFilesTamperedMirrorFailoverAndCleanup(t *testing.T) {
 	res2 := DownloadModelFiles(context.Background(),
 		[]File{{Name: "weights.bin", Size: int64(len(good)), Sha256: sha256Hex(good)}},
 		[]WebSeed{{URL: evilSrv.URL + "/", Flat: true}},
-		dir2, Options{})
+		dir2, Options{AllowLoopback: true})
 	if len(res2) != 1 || res2[0].Status != StatusTampered {
 		t.Fatalf("expected StatusTampered, got %+v", res2)
 	}
@@ -494,6 +494,7 @@ func TestDownloadFileParallelRangeChunksAndCleansBitmap(t *testing.T) {
 		MinParallelBytes: 64 * 1024,
 		ProgressWriter:   &progress,
 		ProgressLabel:    "[1/1] shard-00001.safetensors",
+		AllowLoopback:    true,
 	})
 	if err != nil {
 		t.Fatalf("DownloadFile parallel: %v", err)
@@ -560,6 +561,7 @@ func TestDownloadFileParallelResumeSkipsCompletedChunks(t *testing.T) {
 		ChunkSize:        chunkSize,
 		MinParallelBytes: chunkSize,
 		ProgressWriter:   &bytes.Buffer{},
+		AllowLoopback:    true,
 	})
 	if err != nil {
 		t.Fatalf("DownloadFile parallel resume: %v", err)
@@ -598,6 +600,7 @@ func TestDownloadFileParallelFallbackWhenServerIgnoresRange(t *testing.T) {
 		ChunkSize:        16 * 1024,
 		MinParallelBytes: 32 * 1024,
 		ProgressWriter:   &bytes.Buffer{},
+		AllowLoopback:    true,
 	})
 	if err != nil {
 		t.Fatalf("DownloadFile fallback: %v", err)
@@ -631,6 +634,7 @@ func TestDownloadFileParallelMigratesLegacySequentialPart(t *testing.T) {
 		ChunkSize:        chunkSize,
 		MinParallelBytes: chunkSize,
 		ProgressWriter:   &progress,
+		AllowLoopback:    true,
 	})
 	if err != nil {
 		t.Fatalf("DownloadFile legacy migration: %v", err)
@@ -666,12 +670,89 @@ func TestDownloadModelFilesLogsWarnOnSkippedFile(t *testing.T) {
 		[]File{{Name: "shard.bin", Size: 1024, Sha256: sha256Hex([]byte("x"))}},
 		[]WebSeed{{URL: srv.URL + "/", Flat: true}},
 		t.TempDir(),
-		Options{ProgressWriter: &progress},
+		Options{ProgressWriter: &progress, AllowLoopback: true},
 	)
 	if len(res) != 1 || res[0].Status != StatusMissing {
 		t.Fatalf("expected StatusMissing, got %+v", res)
 	}
 	if !strings.Contains(progress.String(), "[nf] warn: shard.bin skipped") {
 		t.Fatalf("expected stderr warning on skipped file, got %q", progress.String())
+	}
+}
+
+func TestDownloadFileSSRFGuard(t *testing.T) {
+	// Ensure default behavior (no NF_ALLOW_LOOPBACK_WEBSEEDS) blocks loopback,
+	// link-local/metadata, private networks, internal/local domains, non-HTTP(S)
+	// schemes, and embedded userinfo.
+	t.Setenv("NF_ALLOW_LOOPBACK_WEBSEEDS", "")
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("secret-local-data"))
+	}))
+	defer srv.Close()
+
+	blocked := []string{
+		srv.URL + "/model.gguf",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1/secret",
+		"http://127.0.0.1:8080/secret",
+		"http://[::1]:8080/secret",
+		"http://[::ffff:127.0.0.1]/secret",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://10.0.0.1/internal.bin",
+		"http://172.16.0.1/internal.bin",
+		"http://192.168.1.1/internal.bin",
+		"http://100.64.0.1/cgnat.bin",
+		"http://0.0.0.0/unspec.bin",
+		"http://localhost/model.bin",
+		"http://sub.localhost/model.bin",
+		"http://printer.local/model.bin",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"file:///etc/passwd",
+		"ftp://example.com/model.bin",
+		"gopher://example.com/1",
+		"https://user:pass@example.com/model.bin",
+		"https://huggingface.co@evil.example/model.bin",
+	}
+
+	dest := filepath.Join(t.TempDir(), "blocked.bin")
+	for _, rawURL := range blocked {
+		if _, _, err := DownloadFile(context.Background(), rawURL, dest, sha256Hex([]byte("x")), Options{}); err == nil {
+			t.Fatalf("expected SSRF guard to block %q by default", rawURL)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("blocked loopback server received %d requests, want 0", hits)
+	}
+
+	// Redirect from an allowed server to a cloud metadata endpoint must also be blocked.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	if _, _, err := DownloadFile(context.Background(), redirSrv.URL+"/model.bin", dest, sha256Hex([]byte("x")), Options{AllowLoopback: true}); err == nil {
+		t.Fatal("expected redirect to 169.254.169.254 to be blocked even when AllowLoopback is true")
+	}
+
+	// NF_ALLOW_LOOPBACK_WEBSEEDS=1 permits loopback for local tests, while still
+	// blocking metadata/private/non-HTTP(S)/userinfo URLs.
+	t.Setenv("NF_ALLOW_LOOPBACK_WEBSEEDS", "1")
+	goodDest := filepath.Join(t.TempDir(), "loopback-ok.bin")
+	st, _, err := DownloadFile(context.Background(), srv.URL+"/model.gguf", goodDest, sha256Hex([]byte("secret-local-data")), Options{})
+	if err != nil || st != StatusVerified {
+		t.Fatalf("expected loopback download to succeed with NF_ALLOW_LOOPBACK_WEBSEEDS=1: st=%s err=%v", st, err)
+	}
+	for _, stillBlocked := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal.bin",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"file:///etc/passwd",
+		"https://user:pass@example.com/model.bin",
+	} {
+		if _, _, err := DownloadFile(context.Background(), stillBlocked, dest, sha256Hex([]byte("x")), Options{}); err == nil {
+			t.Fatalf("expected %q to stay blocked even with NF_ALLOW_LOOPBACK_WEBSEEDS=1", stillBlocked)
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anacrolix/generics"
 	anacrolixlog "github.com/anacrolix/log"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -725,11 +726,11 @@ func (dp *dirPiece) WriteAt(b []byte, off int64) (int, error) {
 }
 
 func (dp *dirPiece) MarkComplete() error {
-	return dp.ts.completion.Set(dp.pieceKey(), true)
+	return dp.ts.completion.Set(dp.pieceKey(), generics.Some(true))
 }
 
 func (dp *dirPiece) MarkNotComplete() error {
-	return dp.ts.completion.Set(dp.pieceKey(), false)
+	return dp.ts.completion.Set(dp.pieceKey(), generics.Some(false))
 }
 
 func (dp *dirPiece) Completion() storage.Completion {

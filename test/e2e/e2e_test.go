@@ -660,3 +660,37 @@ func TestPrettyPrintedJSONOnValidShape(t *testing.T) {
 		t.Errorf("stdout JSON is not pretty-printed (no indentation); got %q", r.stdout)
 	}
 }
+
+func TestPerCommandHelpAndVersion(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"pull", "--help"}, "nf pull —"},
+		{[]string{"pull", "-h"}, "nf pull —"},
+		{[]string{"search", "--help"}, "nf search —"},
+		{[]string{"help", "seed"}, "nf seed —"},
+		{[]string{"--help"}, "NostrFace CLI (nf)"},
+		{[]string{"-h"}, "NostrFace CLI (nf)"},
+	} {
+		r := run(t, nil, tc.args...)
+		if r.exitCode != 0 {
+			t.Fatalf("%v: exit code = %d, want 0 (stderr=%q)", tc.args, r.exitCode, r.stderr)
+		}
+		if strings.HasPrefix(strings.TrimSpace(r.stdout), "{") {
+			t.Fatalf("%v: help output must be plain text, not JSON: %q", tc.args, r.stdout)
+		}
+		if !strings.Contains(r.stdout, tc.want) {
+			t.Fatalf("%v: stdout missing %q: %q", tc.args, tc.want, r.stdout)
+		}
+	}
+
+	r := run(t, nil, "--version")
+	if r.exitCode != 0 {
+		t.Fatalf("--version: exit code = %d, want 0 (stderr=%q)", r.exitCode, r.stderr)
+	}
+	doc := assertSingleJSONOK(t, r)
+	if v, _ := doc["version"].(string); v == "" {
+		t.Fatalf("--version: missing version field: %v", doc)
+	}
+}

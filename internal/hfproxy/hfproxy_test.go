@@ -107,6 +107,7 @@ func TestParseByteRange(t *testing.T) {
 }
 
 func TestHFProxyEndToEndModelsDatasetsRangeCacheAndIPFS(t *testing.T) {
+	t.Setenv("NF_ALLOW_LOOPBACK_WEBSEEDS", "1")
 	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
 	dsPayload := []byte("parquet-dataset-content-hello")
 	cid := "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
@@ -320,6 +321,7 @@ func TestHFProxyEndToEndModelsDatasetsRangeCacheAndIPFS(t *testing.T) {
 }
 
 func TestHFProxyTamperedBytesReturns502AndNeverCaches(t *testing.T) {
+	t.Setenv("NF_ALLOW_LOOPBACK_WEBSEEDS", "1")
 	good := []byte("real weights")
 	evil := []byte("corrupted mitm bytes")
 	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

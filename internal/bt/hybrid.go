@@ -214,22 +214,26 @@ func CreateHybridTorrent(opts Options) (*Torrent, error) {
 	if len(opts.Files) == 0 {
 		return nil, errors.New("hybrid torrent: at least one file is required")
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]struct{}, len(opts.Files))
+	dirs := make(map[string]struct{})
 	for _, f := range opts.Files {
 		if _, err := validatePath(f.Path); err != nil {
 			return nil, err
 		}
-		if seen[f.Path] {
+		if _, dup := seen[f.Path]; dup {
 			return nil, fmt.Errorf("hybrid torrent: duplicate path %q", f.Path)
 		}
-		seen[f.Path] = true
+		seen[f.Path] = struct{}{}
+		for i := 0; i < len(f.Path); i++ {
+			if f.Path[i] == '/' {
+				dirs[f.Path[:i]] = struct{}{}
+			}
+		}
 	}
 	for _, f := range opts.Files {
 		// a path can't be both a file and a directory
-		for other := range seen {
-			if other != f.Path && strings.HasPrefix(other, f.Path+"/") {
-				return nil, fmt.Errorf("hybrid torrent: %q is both a file and a directory", f.Path)
-			}
+		if _, isDir := dirs[f.Path]; isDir {
+			return nil, fmt.Errorf("hybrid torrent: %q is both a file and a directory", f.Path)
 		}
 	}
 

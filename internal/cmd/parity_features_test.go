@@ -113,6 +113,7 @@ func TestSeedStatusSliceTags(t *testing.T) {
 }
 
 func TestPullSliceAndIPFSGatewayFallback(t *testing.T) {
+	t.Setenv("NF_ALLOW_LOOPBACK_WEBSEEDS", "1")
 	fileA := []byte("slice-zero-file-contents-11111111")
 	fileB := []byte("slice-one-file-contents-22222222")
 
