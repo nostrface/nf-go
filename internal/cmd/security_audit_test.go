@@ -68,6 +68,20 @@ func TestSecurityAudit_RejectsNonHexInfoHashAndFutureTimestamp(t *testing.T) {
 	if err != nil || p.InfoHashHex != validHash {
 		t.Fatalf("expected valid event to parse, got err=%v", err)
 	}
+
+	// Path traversal d-tag must be rejected
+	badD := makeSignedModelEvent(t, sk, now, "../etc", validHash)
+	if _, err := nostr.ParseModelEvent(badD); err == nil {
+		t.Fatal("expected ParseModelEvent to reject traversal d-tag ../etc")
+	}
+
+	// Path traversal upstream URL is stripped to empty string
+	if got := nostr.SanitizeUpstreamURL("https://huggingface.co/../etc"); got != "" {
+		t.Fatalf("expected SanitizeUpstreamURL to strip traversal URL, got %q", got)
+	}
+	if got := nostr.SanitizeUpstreamURL("https://huggingface.co/Qwen/Qwen3-0.6B-FP8"); got == "" {
+		t.Fatal("expected clean HF upstream URL to be preserved")
+	}
 }
 
 func TestSecurityAudit_NpubAuthorNormalization(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -456,6 +457,9 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 	if title == "" || modelID == "" || infoHashHex == "" {
 		return nil, ErrInvalidModelEvent
 	}
+	if !IsSafeModelID(modelID) {
+		return nil, ErrInvalidModelEvent
+	}
 	if !strictInfoHashRe.MatchString(infoHashHex) {
 		return nil, ErrInvalidModelEvent
 	}
@@ -611,7 +615,7 @@ func ParseModelEvent(ev *Event) (*ParsedModelEvent, error) {
 		ClaimedOAPContentID: claimed,
 		Type:                modelType,
 		Revision:            revision,
-		Upstream:            first("upstream"),
+		Upstream:            SanitizeUpstreamURL(first("upstream")),
 		Formats:             formats,
 		TotalSize:           totalSize,
 		Trackers:            trackers,
@@ -647,4 +651,78 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// IsSafeModelID validates a kind:2003 d / modelId tag against path traversal
+// and control characters.
+func IsSafeModelID(raw string) bool {
+	if raw == "" || len(raw) > 256 || strings.TrimSpace(raw) == "" {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.Contains(raw, "\\") {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeUpstreamURL strips invalid or path-traversal upstream URLs while
+// preserving clean http(s) URLs without embedded credentials.
+func SanitizeUpstreamURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || strings.Contains(trimmed, "\\") {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return ""
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	var afterScheme string
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		afterScheme = trimmed[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		afterScheme = trimmed[len("http://"):]
+	default:
+		return ""
+	}
+	var authority, pathPart string
+	if idx := strings.IndexByte(afterScheme, '/'); idx != -1 {
+		authority = afterScheme[:idx]
+		pathPart = afterScheme[idx:]
+	} else {
+		authority = afterScheme
+		if q := strings.IndexAny(authority, "?#"); q != -1 {
+			authority = authority[:q]
+		}
+	}
+	if authority == "" || strings.Contains(authority, "@") {
+		return ""
+	}
+	if pathPart != "" {
+		if q := strings.IndexAny(pathPart, "?#"); q != -1 {
+			pathPart = pathPart[:q]
+		}
+		for _, seg := range strings.Split(pathPart, "/") {
+			decoded, err := url.PathUnescape(seg)
+			if err != nil {
+				return ""
+			}
+			if decoded == "." || decoded == ".." || strings.Contains(decoded, "/") || strings.Contains(decoded, "\\") {
+				return ""
+			}
+		}
+	}
+	return trimmed
 }
