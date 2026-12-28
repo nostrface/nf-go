@@ -628,11 +628,11 @@ func TestGlpGgufConstants(t *testing.T) {
 	if GlpGgufEncoding != "gguf+zlib+base64" {
 		t.Fatalf("GlpGgufEncoding = %q", GlpGgufEncoding)
 	}
-	if MaxGlpPatchZlibBytes != 1024*1024 {
-		t.Fatalf("MaxGlpPatchZlibBytes = %d, want 1048576", MaxGlpPatchZlibBytes)
+	if MaxGlpPatchZlibBytes != 1408*1024 {
+		t.Fatalf("MaxGlpPatchZlibBytes = %d, want 1441792", MaxGlpPatchZlibBytes)
 	}
-	if MaxGlpPatchRawBytes != 1536*1024 {
-		t.Fatalf("MaxGlpPatchRawBytes = %d, want 1572864", MaxGlpPatchRawBytes)
+	if MaxGlpPatchRawBytes != 2*1024*1024 {
+		t.Fatalf("MaxGlpPatchRawBytes = %d, want 2097152", MaxGlpPatchRawBytes)
 	}
 	if FormatGlpGguf != "glp-gguf" {
 		t.Fatalf("FormatGlpGguf = %q", FormatGlpGguf)

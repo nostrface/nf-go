@@ -48,11 +48,11 @@ const (
 	// GlpGgufEncoding is the required `encoding` tag value for Weightless GLP GGUF v3 kind-2006 events.
 	GlpGgufEncoding = "gguf+zlib+base64"
 
-	// MaxGlpPatchZlibBytes is the max zlib-compressed payload size for a GLP GGUF kind-2006 event (1 MiB).
-	MaxGlpPatchZlibBytes = 1024 * 1024
+	// MaxGlpPatchZlibBytes is the max zlib-compressed payload size for a GLP GGUF kind-2006 event (1.375 MiB; fits inside 2 MiB relay frame after base64).
+	MaxGlpPatchZlibBytes = 1408 * 1024
 
-	// MaxGlpPatchRawBytes is the max uncompressed GLP GGUF size (1.5 MiB zip-bomb safety cap).
-	MaxGlpPatchRawBytes = 1536 * 1024
+	// MaxGlpPatchRawBytes is the max uncompressed GLP GGUF size (2 MiB zip-bomb safety cap).
+	MaxGlpPatchRawBytes = 2 * 1024 * 1024
 )
 
 // WeightPatchFormat classifies the structure of a weight patch.

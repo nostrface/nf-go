@@ -78,6 +78,12 @@ func runPatch(a *cli.ParsedArgs) (int, error) {
 		if nsec == "" {
 			nsec = envNsec()
 		}
+		if nsec == "" {
+			savedPath := filepath.Join(filepath.Dir(pledgeConfigPath()), "nkey")
+			if rawBytes, err := os.ReadFile(savedPath); err == nil {
+				nsec = strings.TrimSpace(string(rawBytes))
+			}
+		}
 		return runPatchPublish(patchPublishOpts{
 			File:            file,
 			BaseModelID:     baseModelID,
@@ -542,7 +548,7 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 	}
 
 	if opts.Nsec == "" {
-		return 0, fmt.Errorf("patch publish: --nsec nsec1... or NF_NSEC env is required")
+		return 0, fmt.Errorf("patch publish: Nostr key required (--nsec nsec1..., NF_NSEC env, or ~/.config/nostrface/nkey via `nf ui`)")
 	}
 	if len(opts.Relays) == 0 {
 		return 0, fmt.Errorf("patch publish: --relays ws://... or NF_RELAYS env is required")
