@@ -430,14 +430,10 @@ func validatePatch(args *ParsedArgs) error {
 	case "publish":
 		file := ""
 		if len(args.Positional) > 1 {
-			file = args.Positional[1]
+			file = strings.TrimSpace(args.Positional[1])
 		}
-		base := Flag(args, "base")
-		if base == "" {
-			base = Flag(args, "id")
-		}
-		if file == "" || base == "" {
-			return errors.New("patch publish: usage: nf patch publish <file.safetensors|file.zlib> --base <org/model> [--title T] [--summary S] [--relays ...] [--nsec ...]")
+		if file == "" {
+			return errors.New("patch publish: usage: nf patch publish <file.safetensors|file.gguf|file.zlib> [--base <org/model>] [--title T] [--summary S] [--relays ...] [--nsec ...]")
 		}
 	case "export":
 		eventID := ""

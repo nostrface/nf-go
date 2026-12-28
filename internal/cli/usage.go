@@ -446,7 +446,7 @@ Examples:
 Usage:
   nf patch inspect <file|event-id>
   nf patch list [--base <org/model>] [--limit N]
-  nf patch publish <file> --base <org/model> [options]
+  nf patch publish <file> [--base <org/model>] [options]
   nf patch export <event-id> --out <file> [--zlib]
   nf patch apply <file|event-id> --model <path> [options]
 

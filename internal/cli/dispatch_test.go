@@ -182,7 +182,7 @@ func TestMainValidationErrors(t *testing.T) {
 		{"patch unknown sub", []string{"patch", "bogus"}, "patch: usage: nf patch <inspect|list|publish|export|apply> ..."},
 		{"patch inspect missing target", []string{"patch", "inspect"}, "patch inspect: usage: nf patch inspect <file.safetensors|file.zlib|event-id>"},
 		{"patch list bad limit", []string{"patch", "list", "--limit", "0"}, "patch list: --limit must be a positive integer"},
-		{"patch publish missing base", []string{"patch", "publish", "p.safetensors"}, "patch publish: usage: nf patch publish <file.safetensors|file.zlib> --base <org/model> [--title T] [--summary S] [--relays ...] [--nsec ...]"},
+		{"patch publish missing file", []string{"patch", "publish"}, "patch publish: usage: nf patch publish <file.safetensors|file.gguf|file.zlib> [--base <org/model>] [--title T] [--summary S] [--relays ...] [--nsec ...]"},
 		{"patch export missing out", []string{"patch", "export", "abcd"}, "patch export: usage: nf patch export <event-id> --out <patch.safetensors> [--zlib]"},
 		{"patch apply missing model", []string{"patch", "apply", "p.safetensors"}, "patch apply: usage: nf patch apply <file|event-id> --model <model.safetensors|dir> [--out patched.safetensors] [--dry-run]"},
 	}
@@ -243,6 +243,7 @@ func TestMainStubNotImplemented(t *testing.T) {
 		{"patch", "inspect", "p.safetensors"},
 		{"patch", "list"},
 		{"patch", "publish", "p.safetensors", "--base", "org/model"},
+		{"patch", "publish", "p.gguf"},
 		{"patch", "export", "abcd", "--out", "p.safetensors", "--zlib"},
 		{"patch", "apply", "p.safetensors", "--model", "model.safetensors"},
 		{"profile"},

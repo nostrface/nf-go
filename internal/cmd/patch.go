@@ -63,8 +63,8 @@ func runPatch(a *cli.ParsedArgs) (int, error) {
 		if baseModelID == "" {
 			baseModelID = cli.Flag(a, "id")
 		}
-		if file == "" || baseModelID == "" {
-			return 0, fmt.Errorf("patch publish: usage: nf patch publish <file.safetensors|file.zlib> --base <org/model> [--title T] [--summary S] [--relays ...] [--nsec ...]")
+		if strings.TrimSpace(file) == "" {
+			return 0, fmt.Errorf("patch publish: usage: nf patch publish <file.safetensors|file.gguf|file.zlib> [--base <org/model>] [--title T] [--summary S] [--relays ...] [--nsec ...]")
 		}
 		infoHash := cli.Flag(a, "infohash")
 		if infoHash == "" {
@@ -196,6 +196,7 @@ type patchInspectNostrOut struct {
 	BaseModelID     string                        `json:"baseModelId"`
 	BaseInfoHashHex *string                       `json:"baseInfoHashHex"`
 	Summary         *string                       `json:"summary"`
+	Container       string                        `json:"container,omitempty"`
 	Format          nostr.WeightPatchFormat       `json:"format"`
 	SHA256          string                        `json:"sha256"`
 	ZlibSHA256      *string                       `json:"zlibSha256"`
@@ -206,12 +207,14 @@ type patchInspectNostrOut struct {
 	Layers          []string                      `json:"layers"`
 	Rank1Layers     []nostr.Rank1LayerInfo        `json:"rank1Layers"`
 	Tensors         []nostr.SafetensorsTensorInfo `json:"tensors"`
+	Glp             *nostr.ParsedGlpMetadata      `json:"glp,omitempty"`
 }
 
 type patchInspectFileOut struct {
 	OK          bool                          `json:"ok"`
 	Source      string                        `json:"source"`
 	File        string                        `json:"file"`
+	Container   string                        `json:"container,omitempty"`
 	Format      nostr.WeightPatchFormat       `json:"format"`
 	SHA256      string                        `json:"sha256"`
 	ZlibSHA256  string                        `json:"zlibSha256"`
@@ -222,6 +225,7 @@ type patchInspectFileOut struct {
 	Layers      []string                      `json:"layers"`
 	Rank1Layers []nostr.Rank1LayerInfo        `json:"rank1Layers"`
 	Tensors     []nostr.SafetensorsTensorInfo `json:"tensors"`
+	Glp         *nostr.ParsedGlpMetadata      `json:"glp,omitempty"`
 }
 
 func runPatchInspect(target string, relays []string, w io.Writer) (int, error) {
@@ -246,6 +250,7 @@ func runPatchInspect(target string, relays []string, w io.Writer) (int, error) {
 			BaseModelID:     parsed.BaseModelID,
 			BaseInfoHashHex: nullableStr(parsed.BaseInfoHashHex),
 			Summary:         nullableStr(parsed.Summary),
+			Container:       verified.Header.Container,
 			Format:          verified.Header.Format,
 			SHA256:          parsed.SHA256,
 			ZlibSHA256:      nullableStr(parsed.ZlibSHA256),
@@ -256,6 +261,7 @@ func runPatchInspect(target string, relays []string, w io.Writer) (int, error) {
 			Layers:          verified.Header.Layers,
 			Rank1Layers:     verified.Header.Rank1Layers,
 			Tensors:         verified.Header.Tensors,
+			Glp:             verified.Header.Glp,
 		})
 	}
 
@@ -275,6 +281,7 @@ func runPatchInspect(target string, relays []string, w io.Writer) (int, error) {
 		OK:          true,
 		Source:      "file",
 		File:        absPath,
+		Container:   inspected.Header.Container,
 		Format:      inspected.Header.Format,
 		SHA256:      inspected.SHA256,
 		ZlibSHA256:  inspected.ZlibSHA256,
@@ -285,6 +292,7 @@ func runPatchInspect(target string, relays []string, w io.Writer) (int, error) {
 		Layers:      inspected.Header.Layers,
 		Rank1Layers: inspected.Header.Rank1Layers,
 		Tensors:     inspected.Header.Tensors,
+		Glp:         inspected.Header.Glp,
 	})
 }
 
@@ -293,20 +301,26 @@ func runPatchInspect(target string, relays []string, w io.Writer) (int, error) {
 // ---------------------------------------------------------------------------
 
 type patchListEntry struct {
-	ID              string                  `json:"id"`
-	Title           string                  `json:"title"`
-	BaseModelID     string                  `json:"baseModelId"`
-	BaseInfoHashHex *string                 `json:"baseInfoHashHex"`
-	Format          nostr.WeightPatchFormat `json:"format"`
-	RawSize         int                     `json:"rawSize"`
-	ZlibSize        int                     `json:"zlibSize"`
-	QRReady         bool                    `json:"qrReady"`
-	Layers          []string                `json:"layers"`
-	SHA256          string                  `json:"sha256"`
-	Pubkey          string                  `json:"pubkey"`
-	Npub            string                  `json:"npub"`
-	CreatedAt       int64                   `json:"createdAt"`
-	Summary         *string                 `json:"summary"`
+	ID               string                  `json:"id"`
+	Title            string                  `json:"title"`
+	BaseModelID      string                  `json:"baseModelId"`
+	BaseInfoHashHex  *string                 `json:"baseInfoHashHex"`
+	Format           nostr.WeightPatchFormat `json:"format"`
+	RawSize          int                     `json:"rawSize"`
+	ZlibSize         int                     `json:"zlibSize"`
+	QRReady          bool                    `json:"qrReady"`
+	Layers           []string                `json:"layers"`
+	SHA256           string                  `json:"sha256"`
+	Pubkey           string                  `json:"pubkey"`
+	Npub             string                  `json:"npub"`
+	CreatedAt        int64                   `json:"createdAt"`
+	Summary          *string                 `json:"summary"`
+	GlpVersion       int                     `json:"glpVersion,omitempty"`
+	GlpHook          string                  `json:"glpHook,omitempty"`
+	GlpAlpha         *float64                `json:"glpAlpha,omitempty"`
+	GlpHidden        int                     `json:"glpHidden,omitempty"`
+	GlpLayers        string                  `json:"glpLayers,omitempty"`
+	GlpContentSHA256 string                  `json:"glpContentSha256,omitempty"`
 }
 
 type patchListOut struct {
@@ -364,20 +378,26 @@ func runPatchList(base string, limit int, relays []string, w io.Writer) (int, er
 	patches := make([]patchListEntry, 0, len(parsedList))
 	for _, p := range parsedList {
 		patches = append(patches, patchListEntry{
-			ID:              p.ID,
-			Title:           p.Title,
-			BaseModelID:     p.BaseModelID,
-			BaseInfoHashHex: nullableStr(p.BaseInfoHashHex),
-			Format:          p.Format,
-			RawSize:         p.RawSize,
-			ZlibSize:        p.ZlibSize,
-			QRReady:         p.QRReady,
-			Layers:          p.Layers,
-			SHA256:          p.SHA256,
-			Pubkey:          p.Pubkey,
-			Npub:            encodeNpubHex(p.Pubkey),
-			CreatedAt:       p.CreatedAt,
-			Summary:         nullableStr(p.Summary),
+			ID:               p.ID,
+			Title:            p.Title,
+			BaseModelID:      p.BaseModelID,
+			BaseInfoHashHex:  nullableStr(p.BaseInfoHashHex),
+			Format:           p.Format,
+			RawSize:          p.RawSize,
+			ZlibSize:         p.ZlibSize,
+			QRReady:          p.QRReady,
+			Layers:           p.Layers,
+			SHA256:           p.SHA256,
+			Pubkey:           p.Pubkey,
+			Npub:             encodeNpubHex(p.Pubkey),
+			CreatedAt:        p.CreatedAt,
+			Summary:          nullableStr(p.Summary),
+			GlpVersion:       p.GlpVersion,
+			GlpHook:          p.GlpHook,
+			GlpAlpha:         p.GlpAlpha,
+			GlpHidden:        p.GlpHidden,
+			GlpLayers:        p.GlpLayers,
+			GlpContentSHA256: p.GlpContentSHA256,
 		})
 	}
 	return 0, writeJSON(w, patchListOut{
@@ -404,31 +424,34 @@ type patchPublishOpts struct {
 }
 
 type patchPublishDryRunOut struct {
-	OK          bool                    `json:"ok"`
-	DryRun      bool                    `json:"dryRun"`
-	Title       string                  `json:"title"`
-	BaseModelID string                  `json:"baseModelId"`
-	Format      nostr.WeightPatchFormat `json:"format"`
-	RawSize     int                     `json:"rawSize"`
-	ZlibSize    int                     `json:"zlibSize"`
-	QRReady     bool                    `json:"qrReady"`
-	Layers      []string                `json:"layers"`
-	SHA256      string                  `json:"sha256"`
+	OK          bool                     `json:"ok"`
+	DryRun      bool                     `json:"dryRun"`
+	Title       string                   `json:"title"`
+	BaseModelID string                   `json:"baseModelId"`
+	Summary     string                   `json:"summary,omitempty"`
+	Format      nostr.WeightPatchFormat  `json:"format"`
+	RawSize     int                      `json:"rawSize"`
+	ZlibSize    int                      `json:"zlibSize"`
+	QRReady     bool                     `json:"qrReady"`
+	Layers      []string                 `json:"layers"`
+	SHA256      string                   `json:"sha256"`
+	Glp         *nostr.ParsedGlpMetadata `json:"glp,omitempty"`
 }
 
 type patchPublishOut struct {
-	OK             bool                    `json:"ok"`
-	EventID        string                  `json:"eventId"`
-	Pubkey         string                  `json:"pubkey"`
-	Npub           string                  `json:"npub"`
-	Title          string                  `json:"title"`
-	BaseModelID    string                  `json:"baseModelId"`
-	Format         nostr.WeightPatchFormat `json:"format"`
-	RawSize        int                     `json:"rawSize"`
-	ZlibSize       int                     `json:"zlibSize"`
-	QRReady        bool                    `json:"qrReady"`
-	SHA256         string                  `json:"sha256"`
-	RelaysAccepted int                     `json:"relaysAccepted"`
+	OK             bool                     `json:"ok"`
+	EventID        string                   `json:"eventId"`
+	Pubkey         string                   `json:"pubkey"`
+	Npub           string                   `json:"npub"`
+	Title          string                   `json:"title"`
+	BaseModelID    string                   `json:"baseModelId"`
+	Format         nostr.WeightPatchFormat  `json:"format"`
+	RawSize        int                      `json:"rawSize"`
+	ZlibSize       int                      `json:"zlibSize"`
+	QRReady        bool                     `json:"qrReady"`
+	SHA256         string                   `json:"sha256"`
+	RelaysAccepted int                      `json:"relaysAccepted"`
+	Glp            *nostr.ParsedGlpMetadata `json:"glp,omitempty"`
 }
 
 func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
@@ -445,14 +468,60 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 		return 0, err
 	}
 
+	baseModelID := strings.TrimSpace(opts.BaseModelID)
+	if baseModelID == "" && inspected.Header.Glp != nil {
+		baseModelID = strings.TrimSpace(inspected.Header.Glp.BaseModel)
+	}
+	if baseModelID == "" {
+		return 0, fmt.Errorf("patch publish: --base <org/model> is required (not found in patch metadata)")
+	}
+
 	title := strings.TrimSpace(opts.Title)
 	if title == "" {
-		parts := strings.Split(opts.BaseModelID, "/")
-		shortName := parts[len(parts)-1]
-		if shortName == "" {
-			shortName = opts.BaseModelID
+		if glp := inspected.Header.Glp; glp != nil {
+			if glp.Name != "" {
+				title = glp.Name
+			} else {
+				parts := strings.Split(baseModelID, "/")
+				shortName := parts[len(parts)-1]
+				if shortName == "" {
+					shortName = baseModelID
+				}
+				if glp.LayerRange != "" {
+					title = fmt.Sprintf("%s GLP %s", shortName, glp.LayerRange)
+				} else {
+					title = fmt.Sprintf("%s %s patch", shortName, inspected.Header.Format)
+				}
+			}
+		} else {
+			parts := strings.Split(baseModelID, "/")
+			shortName := parts[len(parts)-1]
+			if shortName == "" {
+				shortName = baseModelID
+			}
+			title = fmt.Sprintf("%s %s patch", shortName, inspected.Header.Format)
 		}
-		title = fmt.Sprintf("%s %s patch", shortName, inspected.Header.Format)
+	}
+
+	summary := strings.TrimSpace(opts.Summary)
+	if summary == "" && inspected.Header.Glp != nil {
+		glp := inspected.Header.Glp
+		if glp.Description != "" {
+			summary = glp.Description
+		} else {
+			metaParts := []string{fmt.Sprintf("mode=%s", glp.Mode)}
+			if glp.HookPoint != "" {
+				metaParts = append(metaParts, fmt.Sprintf("hook=%s", glp.HookPoint))
+			}
+			if glp.LayerRange != "" {
+				metaParts = append(metaParts, glp.LayerRange)
+			}
+			if glp.AlphaDefault != nil {
+				metaParts = append(metaParts, fmt.Sprintf("alpha=%s", strconv.FormatFloat(*glp.AlphaDefault, 'g', -1, 64)))
+			}
+			metaParts = append(metaParts, fmt.Sprintf("hidden=%d", glp.HiddenSize))
+			summary = fmt.Sprintf("Weightless GLP v%d steering vector (%s)", glp.SpecVersion, strings.Join(metaParts, ", "))
+		}
 	}
 
 	if opts.DryRun {
@@ -460,13 +529,15 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 			OK:          true,
 			DryRun:      true,
 			Title:       title,
-			BaseModelID: opts.BaseModelID,
+			BaseModelID: baseModelID,
+			Summary:     summary,
 			Format:      inspected.Header.Format,
 			RawSize:     len(inspected.SafetensorsBytes),
 			ZlibSize:    len(inspected.ZlibBytes),
 			QRReady:     inspected.QRReady,
 			Layers:      inspected.Header.Layers,
 			SHA256:      inspected.SHA256,
+			Glp:         inspected.Header.Glp,
 		})
 	}
 
@@ -483,9 +554,9 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 	}
 	event, err := nostr.CreateWeightPatchEvent(nostr.WeightPatchInput{
 		Title:           title,
-		BaseModelID:     opts.BaseModelID,
+		BaseModelID:     baseModelID,
 		BaseInfoHashHex: opts.BaseInfoHashHex,
-		Summary:         opts.Summary,
+		Summary:         summary,
 		Tags:            opts.Tags,
 		ZlibBytes:       inspected.ZlibBytes,
 	}, secretKey)
@@ -510,13 +581,14 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 		Pubkey:         event.Pubkey,
 		Npub:           encodeNpubHex(event.Pubkey),
 		Title:          title,
-		BaseModelID:    opts.BaseModelID,
+		BaseModelID:    baseModelID,
 		Format:         inspected.Header.Format,
 		RawSize:        len(inspected.SafetensorsBytes),
 		ZlibSize:       len(inspected.ZlibBytes),
 		QRReady:        inspected.QRReady,
 		SHA256:         inspected.SHA256,
 		RelaysAccepted: relaysAccepted,
+		Glp:            inspected.Header.Glp,
 	}); err != nil {
 		return 0, err
 	}
@@ -531,12 +603,13 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 // ---------------------------------------------------------------------------
 
 type patchExportOut struct {
-	OK       bool   `json:"ok"`
-	EventID  string `json:"eventId"`
-	Out      string `json:"out"`
-	Encoding string `json:"encoding"`
-	Bytes    int    `json:"bytes"`
-	SHA256   string `json:"sha256"`
+	OK            bool   `json:"ok"`
+	EventID       string `json:"eventId"`
+	Out           string `json:"out"`
+	Encoding      string `json:"encoding"`
+	Bytes         int    `json:"bytes"`
+	SHA256        string `json:"sha256"`
+	DS41ServeHint string `json:"ds41ServeHint,omitempty"`
 }
 
 func runPatchExport(eventID, outPath string, useZlib bool, relays []string, w io.Writer) (int, error) {
@@ -553,6 +626,8 @@ func runPatchExport(eventID, outPath string, useZlib bool, relays []string, w io
 	if useZlib {
 		outBytes = verified.ZlibBytes
 		encoding = "zlib"
+	} else if verified.Header.Format == nostr.FormatGlpGguf || verified.Header.Container == "gguf" {
+		encoding = "gguf"
 	}
 	resolved, err := filepath.Abs(outPath)
 	if err != nil {
@@ -561,13 +636,22 @@ func runPatchExport(eventID, outPath string, useZlib bool, relays []string, w io
 	if err := os.WriteFile(resolved, outBytes, 0o644); err != nil {
 		return 0, err
 	}
+	var ds41ServeHint string
+	if !useZlib && (verified.Header.Format == nostr.FormatGlpGguf || verified.Header.Container == "gguf") {
+		alphaStr := "1"
+		if verified.Header.Glp != nil && verified.Header.Glp.AlphaDefault != nil {
+			alphaStr = strconv.FormatFloat(*verified.Header.Glp.AlphaDefault, 'g', -1, 64)
+		}
+		ds41ServeHint = fmt.Sprintf("--glp %s --glp-alpha %s --glp-dual-model", resolved, alphaStr)
+	}
 	return 0, writeJSON(w, patchExportOut{
-		OK:       true,
-		EventID:  parsed.ID,
-		Out:      resolved,
-		Encoding: encoding,
-		Bytes:    len(outBytes),
-		SHA256:   parsed.SHA256,
+		OK:            true,
+		EventID:       parsed.ID,
+		Out:           resolved,
+		Encoding:      encoding,
+		Bytes:         len(outBytes),
+		SHA256:        parsed.SHA256,
+		DS41ServeHint: ds41ServeHint,
 	})
 }
 
@@ -691,7 +775,10 @@ type loadedShard struct {
 }
 
 func runPatchApply(opts patchApplyOpts, w io.Writer) (int, error) {
-	var safetensorsBytes []byte
+	var (
+		safetensorsBytes []byte
+		patchHeader      *nostr.ParsedSafetensorsHeader
+	)
 	trimmedTarget := strings.TrimSpace(opts.Target)
 	if hex64Re.MatchString(trimmedTarget) {
 		parsed, err := fetchPatchEventByID(trimmedTarget, opts.Relays)
@@ -703,6 +790,7 @@ func runPatchApply(opts patchApplyOpts, w io.Writer) (int, error) {
 			return 0, err
 		}
 		safetensorsBytes = verified.SafetensorsBytes
+		patchHeader = verified.Header
 	} else {
 		absTarget, err := filepath.Abs(trimmedTarget)
 		if err != nil {
@@ -717,11 +805,19 @@ func runPatchApply(opts patchApplyOpts, w io.Writer) (int, error) {
 			return 0, err
 		}
 		safetensorsBytes = inspected.SafetensorsBytes
+		patchHeader = inspected.Header
 	}
 
-	patchHeader, err := nostr.ParseSafetensorsHeader(safetensorsBytes)
-	if err != nil {
-		return 0, err
+	if patchHeader.Format == nostr.FormatGlpGguf {
+		alphaHint := "1"
+		if patchHeader.Glp != nil && patchHeader.Glp.AlphaDefault != nil {
+			alphaHint = strconv.FormatFloat(*patchHeader.Glp.AlphaDefault, 'g', -1, 64)
+		}
+		return 0, fmt.Errorf(
+			"patch apply: Weightless GLP GGUF patches (%q) apply runtime activation steering with zero repacking and do not modify model weights; export with 'nf patch export <event-id> --out <file.gguf>' and serve with '--glp <file.gguf> --glp-alpha %s --glp-dual-model'",
+			patchHeader.Format,
+			alphaHint,
+		)
 	}
 	if patchHeader.Format != nostr.WeightPatchFormatRank1Q4 || len(patchHeader.Rank1Layers) == 0 {
 		return 0, fmt.Errorf(

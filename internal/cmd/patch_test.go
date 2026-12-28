@@ -2,8 +2,11 @@ package cmd
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -576,5 +579,352 @@ func TestPatchApplyRejectsUnsafeIndexShardPaths(t *testing.T) {
 		if _, err := runPatchApply(patchApplyOpts{Target: patchFile, ModelPath: modelDir, DryRun: true}, &buf); err == nil || !strings.Contains(err.Error(), "invalid shard path") {
 			t.Fatalf("expected invalid shard path error for %q, got %v", bad, err)
 		}
+	}
+}
+
+func buildMockGlpGguf(dim int, layers []int, baseModel, name, desc string, alpha float32) ([]byte, string) {
+	appendStr := func(b *bytes.Buffer, s string) {
+		_ = binary.Write(b, binary.LittleEndian, uint64(len(s)))
+		b.WriteString(s)
+	}
+	h := sha256.New()
+	tensorDatas := make([][]byte, len(layers))
+	layerStrs := make([]string, len(layers))
+	for idx, l := range layers {
+		vals := make([]float64, dim)
+		var sumSq float64
+		for i := 0; i < dim; i++ {
+			v := float64(((i+1)*(l+5))%13-6) + 0.5
+			vals[i] = v
+			sumSq += v * v
+		}
+		norm := math.Sqrt(sumSq)
+		tb := make([]byte, dim*4)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint32(tb[i*4:i*4+4], math.Float32bits(float32(v/norm)))
+		}
+		_, _ = h.Write(tb)
+		tensorDatas[idx] = tb
+		layerStrs[idx] = fmt.Sprintf("%d", l)
+	}
+	contentSHA := hex.EncodeToString(h.Sum(nil))
+
+	type kv struct {
+		k   string
+		typ uint32
+		v   any
+	}
+	kvs := []kv{
+		{"general.architecture", 8, "controlvector"},
+		{"glp.spec_version", 4, uint32(3)},
+		{"glp.mode", 8, "project"},
+		{"glp.alpha_default", 6, alpha},
+		{"glp.rank", 4, uint32(1)},
+		{"glp.hidden_size", 4, uint32(dim)},
+		{"glp.hook_point", 8, "hc_fold_pre_engram"},
+		{"glp.layer_ids_zero_based", 8, strings.Join(layerStrs, ",")},
+		{"glp.content_sha256", 8, contentSHA},
+	}
+	if baseModel != "" {
+		kvs = append(kvs, kv{"glp.base_model", 8, baseModel})
+	}
+	if name != "" {
+		kvs = append(kvs, kv{"general.name", 8, name})
+	}
+	if desc != "" {
+		kvs = append(kvs, kv{"general.description", 8, desc})
+	}
+
+	var hdr bytes.Buffer
+	hdr.WriteString("GGUF")
+	_ = binary.Write(&hdr, binary.LittleEndian, uint32(3))
+	_ = binary.Write(&hdr, binary.LittleEndian, uint64(len(layers)))
+	_ = binary.Write(&hdr, binary.LittleEndian, uint64(len(kvs)))
+	for _, entry := range kvs {
+		appendStr(&hdr, entry.k)
+		_ = binary.Write(&hdr, binary.LittleEndian, entry.typ)
+		switch entry.typ {
+		case 4:
+			_ = binary.Write(&hdr, binary.LittleEndian, entry.v.(uint32))
+		case 6:
+			_ = binary.Write(&hdr, binary.LittleEndian, math.Float32bits(entry.v.(float32)))
+		case 8:
+			appendStr(&hdr, entry.v.(string))
+		}
+	}
+	var offset uint64
+	for i, l := range layers {
+		appendStr(&hdr, fmt.Sprintf("direction.%d", l))
+		_ = binary.Write(&hdr, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&hdr, binary.LittleEndian, uint64(dim))
+		_ = binary.Write(&hdr, binary.LittleEndian, uint32(0)) // F32
+		_ = binary.Write(&hdr, binary.LittleEndian, offset)
+		offset += uint64(len(tensorDatas[i]))
+	}
+	pad := (32 - (hdr.Len() % 32)) % 32
+	for i := 0; i < pad; i++ {
+		hdr.WriteByte(0)
+	}
+	for _, tb := range tensorDatas {
+		hdr.Write(tb)
+	}
+	return hdr.Bytes(), contentSHA
+}
+
+func TestPatchGlpGgufEndToEndLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	ggufFile := filepath.Join(dir, "vector.gguf")
+	exportedGguf := filepath.Join(dir, "exported.gguf")
+	exportedZlib := filepath.Join(dir, "exported.zlib")
+	modelFile := filepath.Join(dir, "model.safetensors")
+
+	ggufBytes, wantContentSHA := buildMockGlpGguf(
+		16,
+		[]int{1, 2, 3},
+		"deepseek-ai/DeepSeek-V4.1-Flash-1214",
+		"glp.dsv41-synthetic-L1-3",
+		"Synthetic projective steering vector",
+		1.5,
+	)
+	if err := os.WriteFile(ggufFile, ggufBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modelFile, buildMockModelSafetensors("F32", "model.layers.0.proj.weight", 4, 2, 1.0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Inspect local GLP GGUF file
+	var inspFileBuf bytes.Buffer
+	if code, err := runPatchInspect(ggufFile, nil, &inspFileBuf); err != nil || code != 0 {
+		t.Fatalf("inspect gguf: code=%d err=%v", code, err)
+	}
+	var inspFileDoc patchInspectFileOut
+	if err := json.Unmarshal(inspFileBuf.Bytes(), &inspFileDoc); err != nil {
+		t.Fatalf("inspect gguf json: %v", err)
+	}
+	if !inspFileDoc.OK || inspFileDoc.Container != "gguf" || inspFileDoc.Format != nostr.FormatGlpGguf || inspFileDoc.Glp == nil {
+		t.Fatalf("unexpected inspect gguf doc: %+v", inspFileDoc)
+	}
+	if inspFileDoc.Glp.SpecVersion != 3 ||
+		inspFileDoc.Glp.HookPoint != "hc_fold_pre_engram" ||
+		inspFileDoc.Glp.LayerRange != "L1-3" ||
+		inspFileDoc.Glp.ComputedContentSHA256 != wantContentSHA {
+		t.Fatalf("unexpected glp metadata: %+v", inspFileDoc.Glp)
+	}
+
+	// 2. Publish --dry-run WITHOUT --base, --title, --summary (auto-resolved from GLP metadata)
+	var dryBuf bytes.Buffer
+	if code, err := runPatchPublish(patchPublishOpts{
+		File:   ggufFile,
+		DryRun: true,
+	}, &dryBuf); err != nil || code != 0 {
+		t.Fatalf("dry-run glp publish: code=%d err=%v", code, err)
+	}
+	var dryDoc patchPublishDryRunOut
+	if err := json.Unmarshal(dryBuf.Bytes(), &dryDoc); err != nil {
+		t.Fatalf("dry-run json: %v", err)
+	}
+	if !dryDoc.OK || !dryDoc.DryRun ||
+		dryDoc.BaseModelID != "deepseek-ai/DeepSeek-V4.1-Flash-1214" ||
+		dryDoc.Title != "glp.dsv41-synthetic-L1-3" ||
+		dryDoc.Summary != "Synthetic projective steering vector" ||
+		dryDoc.Format != nostr.FormatGlpGguf ||
+		dryDoc.Glp == nil {
+		t.Fatalf("unexpected dry-run glp doc: %+v", dryDoc)
+	}
+
+	// Safetensors without --base must still fail
+	stFile := filepath.Join(dir, "st.safetensors")
+	if err := os.WriteFile(stFile, buildMockPatchSafetensors(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stErrBuf bytes.Buffer
+	if _, err := runPatchPublish(patchPublishOpts{File: stFile, DryRun: true}, &stErrBuf); err == nil || !strings.Contains(err.Error(), "--base") {
+		t.Fatalf("expected --base required error for safetensors, got %v", err)
+	}
+
+	// 3. Real publish to stateful relay (omitting --base, --title, --summary)
+	relayURL := startStatefulPatchRelay(t)
+	sk, err := nostr.GenerateSecretKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsec, err := nostr.EncodeSecretKey(sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pubBuf bytes.Buffer
+	if code, err := runPatchPublish(patchPublishOpts{
+		File:   ggufFile,
+		Relays: []string{relayURL},
+		Nsec:   nsec,
+	}, &pubBuf); err != nil || code != 0 {
+		t.Fatalf("publish glp: code=%d err=%v", code, err)
+	}
+	var pubDoc patchPublishOut
+	if err := json.Unmarshal(pubBuf.Bytes(), &pubDoc); err != nil {
+		t.Fatalf("publish glp json: %v", err)
+	}
+	if !pubDoc.OK || pubDoc.Format != nostr.FormatGlpGguf || pubDoc.BaseModelID != "deepseek-ai/DeepSeek-V4.1-Flash-1214" || pubDoc.RelaysAccepted != 1 {
+		t.Fatalf("unexpected publish glp doc: %+v", pubDoc)
+	}
+
+	// 4. List & Inspect from relay
+	var listBuf bytes.Buffer
+	if code, err := runPatchList("deepseek", 0, []string{relayURL}, &listBuf); err != nil || code != 0 {
+		t.Fatalf("list glp: code=%d err=%v", code, err)
+	}
+	var listDoc patchListOut
+	if err := json.Unmarshal(listBuf.Bytes(), &listDoc); err != nil {
+		t.Fatal(err)
+	}
+	if listDoc.Count != 1 || listDoc.Patches[0].Format != nostr.FormatGlpGguf ||
+		listDoc.Patches[0].GlpVersion != 3 || listDoc.Patches[0].GlpLayers != "L1-3" ||
+		listDoc.Patches[0].GlpContentSHA256 != wantContentSHA {
+		t.Fatalf("unexpected list glp doc: %+v", listDoc)
+	}
+
+	var inspNostrBuf bytes.Buffer
+	if code, err := runPatchInspect(pubDoc.EventID, []string{relayURL}, &inspNostrBuf); err != nil || code != 0 {
+		t.Fatalf("inspect glp nostr: code=%d err=%v", code, err)
+	}
+	var inspNostrDoc patchInspectNostrOut
+	if err := json.Unmarshal(inspNostrBuf.Bytes(), &inspNostrDoc); err != nil {
+		t.Fatal(err)
+	}
+	if !inspNostrDoc.OK || inspNostrDoc.Glp == nil || inspNostrDoc.Glp.ComputedContentSHA256 != wantContentSHA {
+		t.Fatalf("unexpected inspect nostr doc: %+v", inspNostrDoc)
+	}
+
+	// 5. Export raw GGUF & check encoding="gguf" + ds41ServeHint
+	var expBuf bytes.Buffer
+	if code, err := runPatchExport(pubDoc.EventID, exportedGguf, false, []string{relayURL}, &expBuf); err != nil || code != 0 {
+		t.Fatalf("export glp gguf: code=%d err=%v", code, err)
+	}
+	var expDoc patchExportOut
+	if err := json.Unmarshal(expBuf.Bytes(), &expDoc); err != nil {
+		t.Fatal(err)
+	}
+	wantHint := fmt.Sprintf("--glp %s --glp-alpha 1.5 --glp-dual-model", exportedGguf)
+	if !expDoc.OK || expDoc.Encoding != "gguf" || expDoc.DS41ServeHint != wantHint {
+		t.Fatalf("unexpected export glp doc: %+v (want hint %q)", expDoc, wantHint)
+	}
+	gotExported, err := os.ReadFile(exportedGguf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotExported, ggufBytes) {
+		t.Fatal("exported gguf bytes differ from original")
+	}
+
+	// Export --zlib and inspect it
+	var expZBuf bytes.Buffer
+	if code, err := runPatchExport(pubDoc.EventID, exportedZlib, true, []string{relayURL}, &expZBuf); err != nil || code != 0 {
+		t.Fatalf("export glp zlib: code=%d err=%v", code, err)
+	}
+	var expZDoc patchExportOut
+	if err := json.Unmarshal(expZBuf.Bytes(), &expZDoc); err != nil {
+		t.Fatal(err)
+	}
+	if expZDoc.Encoding != "zlib" || expZDoc.DS41ServeHint != "" {
+		t.Fatalf("unexpected export zlib doc: %+v", expZDoc)
+	}
+
+	// 6. Apply returns clear zero-repacking runtime steering guidance error
+	for _, target := range []string{ggufFile, pubDoc.EventID} {
+		var applyBuf bytes.Buffer
+		_, err := runPatchApply(patchApplyOpts{
+			Target:    target,
+			ModelPath: modelFile,
+			Relays:    []string{relayURL},
+		}, &applyBuf)
+		if err == nil {
+			t.Fatalf("expected guidance error for patch apply on %s", target)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "nf patch export") || !strings.Contains(msg, "--glp") || !strings.Contains(msg, "--glp-dual-model") {
+			t.Fatalf("patch apply error missing steering guidance: %q", msg)
+		}
+	}
+}
+
+func TestPatchGlpRealFixtureIfPresent(t *testing.T) {
+	const fixturePath = "/tmp/glp-real-fixture.gguf"
+	if _, err := os.Stat(fixturePath); err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("real GLP fixture not present at " + fixturePath)
+		}
+		t.Fatal(err)
+	}
+
+	var inspBuf bytes.Buffer
+	if code, err := runPatchInspect(fixturePath, nil, &inspBuf); err != nil || code != 0 {
+		t.Fatalf("inspect real fixture: code=%d err=%v", code, err)
+	}
+	var inspDoc patchInspectFileOut
+	if err := json.Unmarshal(inspBuf.Bytes(), &inspDoc); err != nil {
+		t.Fatal(err)
+	}
+	if inspDoc.Format != nostr.FormatGlpGguf || inspDoc.Glp == nil ||
+		inspDoc.Glp.LayerRange != "L1-30" ||
+		inspDoc.Glp.HiddenSize != 5120 ||
+		inspDoc.Glp.ComputedContentSHA256 != "59a8ced8ef231d81544de76559a407c48258a1aadd9efb60bb035c0c1836f4cf" {
+		t.Fatalf("unexpected real fixture inspect output: %+v", inspDoc)
+	}
+
+	var dryBuf bytes.Buffer
+	if code, err := runPatchPublish(patchPublishOpts{
+		File:   fixturePath,
+		DryRun: true,
+	}, &dryBuf); err != nil || code != 0 {
+		t.Fatalf("dry-run real fixture publish: code=%d err=%v", code, err)
+	}
+	var dryDoc patchPublishDryRunOut
+	if err := json.Unmarshal(dryBuf.Bytes(), &dryDoc); err != nil {
+		t.Fatal(err)
+	}
+	if dryDoc.BaseModelID != "deepseek-ai/DeepSeek-V4.1-Flash-1214" || dryDoc.Title == "" || dryDoc.Summary == "" {
+		t.Fatalf("unexpected real fixture dry-run output: %+v", dryDoc)
+	}
+
+	// Publish to relay -> export -> verify exact match and ds41ServeHint
+	relayURL := startStatefulPatchRelay(t)
+	sk, err := nostr.GenerateSecretKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsec, err := nostr.EncodeSecretKey(sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pubBuf bytes.Buffer
+	if code, err := runPatchPublish(patchPublishOpts{
+		File:   fixturePath,
+		Relays: []string{relayURL},
+		Nsec:   nsec,
+	}, &pubBuf); err != nil || code != 0 {
+		t.Fatalf("publish real fixture: code=%d err=%v", code, err)
+	}
+	var pubDoc patchPublishOut
+	if err := json.Unmarshal(pubBuf.Bytes(), &pubDoc); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "real.gguf")
+	var expBuf bytes.Buffer
+	if code, err := runPatchExport(pubDoc.EventID, outPath, false, []string{relayURL}, &expBuf); err != nil || code != 0 {
+		t.Fatalf("export real fixture: code=%d err=%v", code, err)
+	}
+	var expDoc patchExportOut
+	if err := json.Unmarshal(expBuf.Bytes(), &expDoc); err != nil {
+		t.Fatal(err)
+	}
+	wantHint := fmt.Sprintf("--glp %s --glp-alpha 1 --glp-dual-model", outPath)
+	if expDoc.Encoding != "gguf" || expDoc.DS41ServeHint != wantHint {
+		t.Fatalf("unexpected real fixture export doc: %+v (want hint %q)", expDoc, wantHint)
+	}
+	origRaw, _ := os.ReadFile(fixturePath)
+	expRaw, _ := os.ReadFile(outPath)
+	if !bytes.Equal(origRaw, expRaw) {
+		t.Fatal("real fixture exported bytes differ from source")
 	}
 }
