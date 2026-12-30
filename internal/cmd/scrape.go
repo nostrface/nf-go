@@ -159,15 +159,11 @@ func runScrape(a *cli.ParsedArgs) (int, error) {
 
 	var secret []byte
 	if cli.HasFlag(a, "publish") {
-		nsec := cli.Flag(a, "nsec")
-		if nsec == "" {
-			nsec = envNsec()
-		}
-		var err error
-		secret, err = nostr.DecodeSecretKey(nsec)
+		rk, err := RequireSigningKey(a, "scrape --publish", true)
 		if err != nil {
 			return 0, err
 		}
+		secret = rk.SecretKey
 	}
 
 	var models []*nostr.ParsedModelEvent

@@ -71,14 +71,22 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		cmd = "version"
 	}
 	switch cmd {
-	case "version", "upgrade", "update", "doctor", "profile":
+	case "version", "upgrade", "update", "doctor", "profile", "login":
 		// no required positional arguments
+	case "key":
+		if len(args.Positional) > 0 {
+			switch args.Positional[0] {
+			case "show", "login", "generate", "import", "clear":
+			default:
+				return 0, errors.New("key: usage: nf key <show|login|generate|import|clear> [options]")
+			}
+		}
 	case "claim":
 		if len(args.Positional) == 0 {
 			return 0, errors.New("claim: usage: nf claim <org> [--space <org/space>] [--key-file <path>] [--verify]")
 		}
 	case "publish":
-		if err := validatePublish(args); err != nil {
+		if err := validatePublish(args, stderr); err != nil {
 			return 0, err
 		}
 	case "search":
@@ -185,12 +193,8 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 			return 0, errors.New("scrape: usage: ow scrape <org/name> | --all")
 		}
 		if HasFlag(args, "publish") {
-			nsec := Flag(args, "nsec")
-			if nsec == "" {
-				nsec = envNsec()
-			}
-			if nsec == "" {
-				return 0, errors.New("scrape: --publish requires --nsec nsec1... or NF_NSEC env")
+			if !hasSigningKey(args, stderr) {
+				return 0, errors.New("scrape: --publish requires --nsec nsec1..., --nsec-file <path>, or NF_NSEC env (or run `nf login` / `nf key generate`)")
 			}
 		}
 		if _, err := durationFlag(args, "timeout"); err != nil {
@@ -228,12 +232,8 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		if len(args.Positional) == 0 {
 			return 0, errors.New(USAGE)
 		}
-		nsec := Flag(args, "nsec")
-		if nsec == "" {
-			nsec = envNsec()
-		}
-		if nsec == "" {
-			return 0, errors.New("comment: --nsec nsec1... or NF_NSEC env is required")
+		if !hasSigningKey(args, stderr) {
+			return 0, errors.New("comment: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)")
 		}
 		if strings.TrimSpace(Flag(args, "content")) == "" {
 			return 0, errors.New("comment: --content is required")
@@ -242,23 +242,15 @@ func dispatch(cmd string, args *ParsedArgs, stdout, stderr io.Writer) (int, erro
 		if len(args.Positional) == 0 {
 			return 0, errors.New(USAGE)
 		}
-		nsec := Flag(args, "nsec")
-		if nsec == "" {
-			nsec = envNsec()
-		}
-		if nsec == "" {
-			return 0, errors.New("seed-status: --nsec nsec1... or NF_NSEC env is required")
+		if !hasSigningKey(args, stderr) {
+			return 0, errors.New("seed-status: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)")
 		}
 	case "report":
 		if len(args.Positional) == 0 {
 			return 0, errors.New(USAGE)
 		}
-		nsec := Flag(args, "nsec")
-		if nsec == "" {
-			nsec = envNsec()
-		}
-		if nsec == "" {
-			return 0, errors.New("report: --nsec nsec1... or NF_NSEC env is required")
+		if !hasSigningKey(args, stderr) {
+			return 0, errors.New("report: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)")
 		}
 		rt := strings.ToLower(Flag(args, "type"))
 		switch rt {
@@ -382,7 +374,7 @@ func validateEngineOptions(args *ParsedArgs) error {
 	return nil
 }
 
-func validatePublish(args *ParsedArgs) error {
+func validatePublish(args *ParsedArgs, stderr io.Writer) error {
 	fromHf := Flag(args, "from-hf")
 	dir := ""
 	if len(args.Positional) > 0 {
@@ -391,12 +383,8 @@ func validatePublish(args *ParsedArgs) error {
 	if dir == "" && fromHf == "" {
 		return errors.New(USAGE)
 	}
-	nsec := Flag(args, "nsec")
-	if nsec == "" {
-		nsec = envNsec()
-	}
-	if dir != "" && nsec == "" {
-		return errors.New("publish: --nsec nsec1... or NF_NSEC env is required")
+	if dir != "" && !hasSigningKey(args, stderr) {
+		return errors.New("publish: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)")
 	}
 	if err := checkModelType(modelTypeFlag(args)); err != nil {
 		return fmt.Errorf("publish: --type %s", err.Error())

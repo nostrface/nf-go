@@ -428,6 +428,10 @@ func runSeed(a *cli.ParsedArgs) (int, error) {
 	}
 	if p == nil {
 		if cli.HasFlag(a, "publish") {
+			rk, kerr := RequireSigningKey(a, "seed --publish", true)
+			if kerr != nil {
+				return 0, kerr
+			}
 			absDir, aerr := filepath.Abs(dir)
 			if aerr != nil {
 				absDir = dir
@@ -446,7 +450,7 @@ func runSeed(a *cli.ParsedArgs) (int, error) {
 				cli.FlagAll(a, "tracker"),
 				cli.HasFlag(a, "no-default-trackers"),
 				true,
-				cli.Flag(a, "nsec"),
+				rk.Nsec,
 			)
 			if perr != nil {
 				return 0, perr

@@ -319,30 +319,53 @@ func resolveProfileRelays(args *cli.ParsedArgs) []string {
 	return dedupeStrings(out)
 }
 
-func loadOrCreateProfileSecretKey(nsecFlag, keyFileFlag string) (sk []byte, created bool, keyPath string, err error) {
-	rawNsec := strings.TrimSpace(nsecFlag)
-	if rawNsec == "" {
-		rawNsec = strings.TrimSpace(os.Getenv("NF_NSEC"))
-	}
-	if rawNsec == "" {
-		rawNsec = strings.TrimSpace(os.Getenv("OW_NSEC"))
-	}
-	if rawNsec != "" {
-		decoded, decErr := nostr.DecodeSecretKey(rawNsec)
-		if decErr != nil {
-			return nil, false, "", fmt.Errorf("profile: invalid nsec: %w", decErr)
+func loadOrCreateProfileSecretKey(nsecFlag, nsecFileFlag, keyFileFlag string) (sk []byte, created bool, keyPath string, err error) {
+	if strings.TrimSpace(keyFileFlag) != "" {
+		if raw := strings.TrimSpace(nsecFlag); raw != "" {
+			decoded, decErr := nostr.DecodeSecretKey(raw)
+			if decErr != nil {
+				return nil, false, "", fmt.Errorf("profile: invalid nsec: %w", decErr)
+			}
+			return decoded, false, "", nil
 		}
-		return decoded, false, "", nil
+		if rawFile := strings.TrimSpace(nsecFileFlag); rawFile != "" {
+			rk, rerr := ResolveNsec("", rawFile)
+			if rerr != nil {
+				return nil, false, "", fmt.Errorf("profile: %w", rerr)
+			}
+			return rk.SecretKey, false, rk.Path, nil
+		}
+		if envVal := strings.TrimSpace(envNsec()); envVal != "" {
+			decoded, decErr := nostr.DecodeSecretKey(envVal)
+			if decErr != nil {
+				return nil, false, "", fmt.Errorf("profile: invalid nsec: %w", decErr)
+			}
+			return decoded, false, "", nil
+		}
+		kp, err := resolvePublisherKeyPath(expandTilde(keyFileFlag))
+		if err != nil {
+			return nil, false, "", err
+		}
+		sk, created, err = loadOrCreatePublisherKey(kp)
+		if err != nil {
+			return nil, false, "", err
+		}
+		return sk, created, kp, nil
 	}
-	kp, err := resolvePublisherKeyPath(keyFileFlag)
+
+	rk, err := ResolveNsec(nsecFlag, nsecFileFlag)
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, "", fmt.Errorf("profile: %w", err)
 	}
-	sk, created, err = loadOrCreatePublisherKey(kp)
+	if rk != nil {
+		return rk.SecretKey, false, rk.Path, nil
+	}
+	p := savedKeyPath()
+	gen, err := generateAndSaveKey(p)
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, "", fmt.Errorf("profile: %w", err)
 	}
-	return sk, created, kp, nil
+	return gen.SecretKey, true, p, nil
 }
 
 func marshalCompactNoEscape(v any) (string, error) {
@@ -411,7 +434,7 @@ func runProfileWithIO(args *cli.ParsedArgs, stdout, _ io.Writer) (int, error) {
 		return 0, fmt.Errorf("profile: --picture must start with https://")
 	}
 
-	sk, created, keyPath, err := loadOrCreateProfileSecretKey(cli.Flag(args, "nsec"), cli.Flag(args, "key-file"))
+	sk, created, keyPath, err := loadOrCreateProfileSecretKey(cli.Flag(args, "nsec"), cli.Flag(args, "nsec-file"), cli.Flag(args, "key-file"))
 	if err != nil {
 		return 0, err
 	}

@@ -209,21 +209,15 @@ func runImport(a *cli.ParsedArgs) (int, error) {
 		return 0, writeJSON(os.Stdout, out)
 	}
 
-	nsec := cli.Flag(a, "nsec")
-	if nsec == "" {
-		nsec = envNsec()
-	}
-	if nsec == "" {
-		return 0, fmt.Errorf("import: --nsec nsec1... or OW_NSEC env is required (or pass --dry-run)")
+	rk, err := RequireSigningKey(a, "import", true)
+	if err != nil {
+		return 0, err
 	}
 	relays := resolveRelays(a)
 	if len(relays) == 0 {
 		return 0, fmt.Errorf("import: --relays ws://... or OW_RELAYS env is required (or pass --dry-run)")
 	}
-	secret, err := nostr.DecodeSecretKey(nsec)
-	if err != nil {
-		return 0, err
-	}
+	secret := rk.SecretKey
 
 	pool := nostr.NewRelayPool(relays, nostr.DefaultTimeoutMs)
 	if err := pool.Connect(); err != nil {
@@ -385,12 +379,13 @@ func runImport6529(a *cli.ParsedArgs) (int, error) {
 		return 0, fmt.Errorf("import 6529: --relays ws://... or NF_RELAYS env is required")
 	}
 	dryRun := cli.HasFlag(a, "dry-run")
-	nsec := cli.Flag(a, "nsec")
-	if nsec == "" {
-		nsec = envNsec()
-	}
-	if !dryRun && nsec == "" {
-		return 0, fmt.Errorf("import 6529: --nsec nsec1... or NF_NSEC env is required (or pass --dry-run)")
+	var secret []byte
+	if !dryRun {
+		rk, err := RequireSigningKey(a, "import 6529", true)
+		if err != nil {
+			return 0, err
+		}
+		secret = rk.SecretKey
 	}
 
 	limit := 300
@@ -460,10 +455,6 @@ func runImport6529(a *cli.ParsedArgs) (int, error) {
 		})
 	}
 
-	secret, err := nostr.DecodeSecretKey(nsec)
-	if err != nil {
-		return 0, err
-	}
 	force := cli.HasFlag(a, "force")
 	out := import6529Output{
 		OK:          true,

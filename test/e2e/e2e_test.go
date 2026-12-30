@@ -342,6 +342,7 @@ func TestInvalidFlagValues(t *testing.T) {
 		{
 			name: "publish missing nsec",
 			args: []string{"publish", "./dir"},
+			env:  map[string]string{"NF_NO_SAVED_KEY": "1"},
 			err:  "--nsec",
 		},
 		{
@@ -385,9 +386,9 @@ func TestInvalidFlagValues(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEnvPrecedence(t *testing.T) {
-	// publish without any nsec -> missing-nsec error.
+	// publish without any nsec -> missing-nsec error when saved/auto key is disabled.
 	t.Run("publish nsec missing from both envs", func(t *testing.T) {
-		r := run(t, nil, "publish", "./dir")
+		r := run(t, map[string]string{"NF_NO_SAVED_KEY": "1"}, "publish", "./dir")
 		if r.exitCode != 1 {
 			t.Fatalf("publish ./dir: exit code = %d, want 1", r.exitCode)
 		}

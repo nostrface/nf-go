@@ -358,8 +358,9 @@ func TestSeedHfCachePublishDryRunWouldPublish(t *testing.T) {
 }
 
 func TestSeedHfCachePublishMissingNsec(t *testing.T) {
-	os.Unsetenv("NF_NSEC")
-	os.Unsetenv("OW_NSEC")
+	t.Setenv("NF_NO_SAVED_KEY", "1")
+	t.Setenv("NF_NSEC", "")
+	t.Setenv("OW_NSEC", "")
 	code, err, out := runHookOut(t, "seed-hf-cache", t.TempDir(), "--publish")
 	if err == nil {
 		t.Fatalf("expected hook error, got code=%d out=%s", code, out)

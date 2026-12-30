@@ -95,6 +95,10 @@ func TestMainHelpAndPerCommandHelp(t *testing.T) {
 		{[]string{"pull", "-h"}, []string{"nf pull —", "Usage:", "--no-p2p"}},
 		{[]string{"search", "--help"}, []string{"nf search —", "Usage:", "--limit <n>"}},
 		{[]string{"help", "seed"}, []string{"nf seed —", "Usage:", "--id <org/model>"}},
+		{[]string{"login", "--help"}, []string{"nf login —", "Usage:", "--origin <url>", "--no-open"}},
+		{[]string{"key", "--help"}, []string{"nf key —", "Usage:", "--reveal", "--force", "--nsec-file <path>"}},
+		{[]string{"help", "login"}, []string{"nf login —", "Usage:", "--no-open"}},
+		{[]string{"help", "key"}, []string{"nf key —", "Usage:", "nf key clear"}},
 	} {
 		code, err, out, stderr := runMain(t, tc.argv...)
 		if err != nil || code != 0 {
@@ -140,13 +144,18 @@ func TestMainHelpAndPerCommandHelp(t *testing.T) {
 }
 
 func TestMainValidationErrors(t *testing.T) {
+	isolated := t.TempDir()
+	t.Setenv("HOME", isolated)
+	t.Setenv("XDG_CONFIG_HOME", isolated)
+	t.Setenv("NF_CONFIG_DIR", isolated)
+
 	cases := []struct {
 		name string
 		argv []string
 		want string
 	}{
 		{"publish no dir no from-hf", []string{"publish"}, USAGE},
-		{"publish missing nsec", []string{"publish", "dir"}, "publish: --nsec nsec1... or NF_NSEC env is required"},
+		{"publish missing nsec", []string{"publish", "dir"}, "publish: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)"},
 		{"publish bad type", []string{"publish", "dir", "--nsec", "nsec1x", "--type", "blob"}, "publish: --type must be model or dataset"},
 		{"publish bad piece length", []string{"publish", "dir", "--nsec", "nsec1x", "--piece-length", "20000"}, "publish: --piece-length must be a power of two >= 16384 (BEP-52)"},
 		{"publish piece length too small", []string{"publish", "dir", "--nsec", "nsec1x", "--piece-length", "8192"}, "publish: --piece-length must be a power of two >= 16384 (BEP-52)"},
@@ -164,16 +173,16 @@ func TestMainValidationErrors(t *testing.T) {
 		{"seed-hf-cache bad limit", []string{"seed-hf-cache", "--limit", "0"}, "seed-hf-cache: --limit must be a positive integer"},
 		{"cross-seed bad limit", []string{"cross-seed", "--limit", "-1"}, "cross-seed: --limit must be a positive integer"},
 		{"scrape missing target", []string{"scrape"}, "scrape: usage: ow scrape <org/name> | --all"},
-		{"scrape publish missing nsec", []string{"scrape", "--all", "--publish"}, "scrape: --publish requires --nsec nsec1... or NF_NSEC env"},
+		{"scrape publish missing nsec", []string{"scrape", "--all", "--publish"}, "scrape: --publish requires --nsec nsec1..., --nsec-file <path>, or NF_NSEC env (or run `nf login` / `nf key generate`)"},
 		{"import bad source", []string{"import", "other"}, "import: usage: nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]"},
 		{"import bad limit", []string{"import", "openface", "--limit", "abc"}, "import: --limit must be a positive integer"},
 		{"import bad min-seeders", []string{"import", "openface", "--min-seeders", "x"}, "import: --min-seeders must be a non-negative integer"},
 		{"hf-import missing id", []string{"hf-import"}, USAGE},
 		{"comment missing id", []string{"comment"}, USAGE},
-		{"comment missing nsec", []string{"comment", "org/name"}, "comment: --nsec nsec1... or NF_NSEC env is required"},
+		{"comment missing nsec", []string{"comment", "org/name"}, "comment: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)"},
 		{"comment empty content", []string{"comment", "org/name", "--nsec", "nsec1x", "--content", "  "}, "comment: --content is required"},
-		{"seed-status missing nsec", []string{"seed-status", "org/name"}, "seed-status: --nsec nsec1... or NF_NSEC env is required"},
-		{"report missing nsec", []string{"report", "org/name"}, "report: --nsec nsec1... or NF_NSEC env is required"},
+		{"seed-status missing nsec", []string{"seed-status", "org/name"}, "seed-status: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)"},
+		{"report missing nsec", []string{"report", "org/name"}, "report: --nsec nsec1..., --nsec-file <path>, or NF_NSEC env is required (or run `nf login` / `nf key generate`)"},
 		{"report bad type", []string{"report", "org/name", "--nsec", "nsec1x", "--type", "spam!"}, `report: --type must be one of spam|scam|mislabeled|malware|other (got "spam!")`},
 		{"torznab bad port", []string{"torznab", "--relay", "ws://a", "--port", "0"}, "torznab: --port must be an integer 1-65535"},
 		{"serve bad port", []string{"serve", "--relay", "ws://a", "--port", "-1"}, "serve: --port must be an integer 0-65535"},
@@ -185,8 +194,9 @@ func TestMainValidationErrors(t *testing.T) {
 		{"patch publish missing file", []string{"patch", "publish"}, "patch publish: usage: nf patch publish <file.safetensors|file.gguf|file.zlib> [--base <org/model>] [--title T] [--summary S] [--relays ...] [--nsec ...]"},
 		{"patch export missing out", []string{"patch", "export", "abcd"}, "patch export: usage: nf patch export <event-id> --out <patch.safetensors> [--zlib]"},
 		{"patch apply missing model", []string{"patch", "apply", "p.safetensors"}, "patch apply: usage: nf patch apply <file|event-id> --model <model.safetensors|dir> [--out patched.safetensors] [--dry-run]"},
+		{"key unknown sub", []string{"key", "bogus"}, "key: usage: nf key <show|login|generate|import|clear> [options]"},
 	}
-	withEnv(t, map[string]string{})
+	withEnv(t, map[string]string{"NF_NO_SAVED_KEY": "1"})
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, err, _, _ := runMain(t, c.argv...)
@@ -201,7 +211,7 @@ func TestMainValidationErrors(t *testing.T) {
 }
 
 func TestMainNsecFromEnvSatisfiesRequirement(t *testing.T) {
-	withEnv(t, map[string]string{"NF_NSEC": "nsec1env"})
+	withEnv(t, map[string]string{"NF_NSEC": "nsec1env", "NF_NO_SAVED_KEY": "1"})
 	_, err, _, _ := runMain(t, "publish", "dir")
 	if err != nil && !errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("err = %v, want ErrNotImplemented", err)
@@ -210,10 +220,16 @@ func TestMainNsecFromEnvSatisfiesRequirement(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotImplemented (validation passed)", err)
 	}
 	// OW_ fallback when NF_ is unset
-	withEnv(t, map[string]string{"OW_NSEC": "nsec1ow"})
+	withEnv(t, map[string]string{"OW_NSEC": "nsec1ow", "NF_NO_SAVED_KEY": "1"})
 	_, err, _, _ = runMain(t, "comment", "org/name", "--content", "hi")
 	if !errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("OW_NSEC fallback: err = %v, want ErrNotImplemented", err)
+	}
+	// Saved-key / auto-setup allowed when NF_NO_SAVED_KEY is unset
+	withEnv(t, map[string]string{})
+	_, err, _, _ = runMain(t, "publish", "dir")
+	if !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("saved-key allowed: err = %v, want ErrNotImplemented", err)
 	}
 }
 
@@ -248,6 +264,15 @@ func TestMainStubNotImplemented(t *testing.T) {
 		{"patch", "apply", "p.safetensors", "--model", "model.safetensors"},
 		{"profile"},
 		{"profile", "--show"},
+		{"login"},
+		{"login", "--no-open"},
+		{"key"},
+		{"key", "show"},
+		{"key", "generate"},
+		{"key", "import"},
+		{"key", "clear"},
+		{"key", "login"},
+		{"publish", "dir", "--nsec-file", "/tmp/some.key"},
 	} {
 		_, err, _, _ := runMain(t, argv...)
 		if !errors.Is(err, ErrNotImplemented) {

@@ -415,6 +415,9 @@ func TestImportSkipsExisting(t *testing.T) {
 }
 
 func TestImportMissingNsec(t *testing.T) {
+	t.Setenv("NF_NO_SAVED_KEY", "1")
+	t.Setenv("NF_NSEC", "")
+	t.Setenv("OW_NSEC", "")
 	url := startCatalogServer(t, importCatalogLine)
 	code, err, _ := runHookCmd(t, "import", "openface", "--url", url)
 	if err == nil || code != 0 {

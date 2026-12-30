@@ -45,6 +45,7 @@ var defaultBooleanFlags = map[string]bool{
 	"hf":                  true,
 	"zlib":                true,
 	"show":                true,
+	"reveal":              true,
 	"help":                true,
 }
 

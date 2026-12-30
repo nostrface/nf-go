@@ -238,9 +238,17 @@ func runDownloadCoreWithOpts(rawTarget, dir string, relays []string, revision st
 		if opts.Slice != "" {
 			return 0, fmt.Errorf("pull: --publish cannot be combined with --slice (full repository required to publish kind:2003 torrent)")
 		}
-		if _, err := resolveAutoArchiveSecretKey(opts.Nsec); err != nil {
-			return 0, err
+		var rk *ResolvedKey
+		var kerr error
+		if opts.Args != nil {
+			rk, kerr = RequireSigningKey(opts.Args, "pull --publish", true)
+		} else {
+			rk, kerr = RequireSigningKey(cli.ParseArgs([]string{"--nsec", opts.Nsec}), "pull --publish", false)
 		}
+		if kerr != nil {
+			return 0, kerr
+		}
+		opts.Nsec = rk.Nsec
 	}
 
 	selected, revisions, relayErr := resolveModelEvent(relays, modelID, revision, authors)

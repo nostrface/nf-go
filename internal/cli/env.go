@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"io"
 	"os"
 	"strings"
 )
@@ -19,6 +20,31 @@ var DefaultCLIRelays = []string{
 // envNsec returns NF_NSEC ?? OW_NSEC (cli.ts envNsec).
 func envNsec() string {
 	return envWithFallback("NF_NSEC", "OW_NSEC")
+}
+
+func noSavedKeyEnv() bool {
+	v, ok := lookupEnv("NF_NO_SAVED_KEY")
+	if !ok {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(v))
+	return s == "1" || s == "true" || s == "yes"
+}
+
+// hasSigningKey reports whether a signing key is available via --nsec,
+// --nsec-file, NF_NSEC/OW_NSEC, or whether saved keys / automatic key setup
+// in internal/cmd are allowed (disabled when NF_NO_SAVED_KEY=1).
+func hasSigningKey(args *ParsedArgs, _ io.Writer) bool {
+	if strings.TrimSpace(Flag(args, "nsec")) != "" {
+		return true
+	}
+	if strings.TrimSpace(Flag(args, "nsec-file")) != "" {
+		return true
+	}
+	if strings.TrimSpace(envNsec()) != "" {
+		return true
+	}
+	return !noSavedKeyEnv()
 }
 
 // envRelays returns NF_RELAYS ?? OW_RELAYS parsed as a comma-separated list,

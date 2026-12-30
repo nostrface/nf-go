@@ -293,10 +293,6 @@ func runSeedHfCache(a *cli.ParsedArgs) (int, error) {
 	}
 	publish := cli.HasFlag(a, "publish")
 	dryRun := cli.HasFlag(a, "dry-run")
-	nsec := cli.Flag(a, "nsec")
-	if nsec == "" {
-		nsec = envNsec()
-	}
 	typeFlag := cli.Flag(a, "type")
 	if typeFlag == "" && cli.HasFlag(a, "dataset") {
 		typeFlag = "dataset"
@@ -308,8 +304,13 @@ func runSeedHfCache(a *cli.ParsedArgs) (int, error) {
 	}
 	relays := resolveRelays(a)
 
-	if publish && !dryRun && nsec == "" {
-		return 0, errStr("seed-hf-cache: --publish requires --nsec nsec1... or NF_NSEC env")
+	var publishSecret []byte
+	if publish && !dryRun {
+		rk, err := RequireSigningKey(a, "seed-hf-cache --publish", true)
+		if err != nil {
+			return 0, err
+		}
+		publishSecret = rk.SecretKey
 	}
 
 	snapshots := scanHfCache(cacheDir, nostr.ModelType(typeFlag), filter, limit)
@@ -449,15 +450,7 @@ func runSeedHfCache(a *cli.ParsedArgs) (int, error) {
 		}
 		formats := hf.DetectFormats(relNames, hf.RepoType(snap.Type))
 		upstream, flatWebSeed := hfUpstreamUrls(snap.Type, snap.ModelID, snap.Revision)
-		sk, err := nostr.DecodeSecretKey(nsec)
-		if err != nil {
-			results = append(results, snapshotActionResult{
-				ModelID: snap.ModelID, Type: string(snap.Type), Revision: snap.Revision,
-				SnapshotDir: snap.SnapshotDir, TotalSize: snap.TotalSize,
-				FileCount: len(snap.Files), Status: "error", Reason: err.Error(),
-			})
-			continue
-		}
+		sk := publishSecret
 		files := make([]nostr.ModelFile, 0, len(built.Files))
 		for _, bf := range built.Files {
 			files = append(files, nostr.ModelFile{Name: bf.Path, Size: bf.Length, SHA256: bf.SHA256})

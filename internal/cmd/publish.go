@@ -87,9 +87,9 @@ func runPublish(a *cli.ParsedArgs) (int, error) {
 		}
 	}
 
-	nsec := cli.Flag(a, "nsec")
-	if nsec == "" {
-		nsec = envNsec()
+	rk, err := RequireSigningKey(a, "publish", true)
+	if err != nil {
+		return 0, err
 	}
 
 	root, err := filepath.Abs(dir)
@@ -264,10 +264,7 @@ func runPublish(a *cli.ParsedArgs) (int, error) {
 		upstream = hf.Upstream
 	}
 
-	secret, err := nostr.DecodeSecretKey(nsec)
-	if err != nil {
-		return 0, err
-	}
+	secret := rk.SecretKey
 	pubFiles := make([]nostr.ModelFile, 0, len(files))
 	for _, f := range files {
 		pubFiles = append(pubFiles, nostr.ModelFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256, PiecesRoot: f.PiecesRoot})

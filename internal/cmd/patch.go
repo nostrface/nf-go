@@ -74,15 +74,14 @@ func runPatch(a *cli.ParsedArgs) (int, error) {
 		if summary == "" {
 			summary = cli.Flag(a, "content")
 		}
+		dryRun := cli.HasFlag(a, "dry-run")
 		nsec := cli.Flag(a, "nsec")
-		if nsec == "" {
-			nsec = envNsec()
-		}
-		if nsec == "" {
-			savedPath := filepath.Join(filepath.Dir(pledgeConfigPath()), "nkey")
-			if rawBytes, err := os.ReadFile(savedPath); err == nil {
-				nsec = strings.TrimSpace(string(rawBytes))
+		if !dryRun {
+			rk, err := RequireSigningKey(a, "patch publish", true)
+			if err != nil {
+				return 0, err
 			}
+			nsec = rk.Nsec
 		}
 		return runPatchPublish(patchPublishOpts{
 			File:            file,
@@ -91,7 +90,7 @@ func runPatch(a *cli.ParsedArgs) (int, error) {
 			BaseInfoHashHex: infoHash,
 			Summary:         summary,
 			Tags:            cli.FlagAll(a, "tag"),
-			DryRun:          cli.HasFlag(a, "dry-run"),
+			DryRun:          dryRun,
 			Relays:          relays,
 			Nsec:            nsec,
 		}, os.Stdout)
@@ -548,7 +547,14 @@ func runPatchPublish(opts patchPublishOpts, w io.Writer) (int, error) {
 	}
 
 	if opts.Nsec == "" {
-		return 0, fmt.Errorf("patch publish: Nostr key required (--nsec nsec1..., NF_NSEC env, or ~/.config/nostrface/nkey via `nf ui`)")
+		rk, err := ResolveNsec("", "")
+		if err != nil {
+			return 0, err
+		}
+		if rk == nil {
+			return 0, missingSigningKeyError("patch publish")
+		}
+		opts.Nsec = rk.Nsec
 	}
 	if len(opts.Relays) == 0 {
 		return 0, fmt.Errorf("patch publish: --relays ws://... or NF_RELAYS env is required")

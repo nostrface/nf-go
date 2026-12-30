@@ -97,14 +97,6 @@ func publishSocialEvent(event *nostr.Event, relays []string) (any, error) {
 	return res, nil
 }
 
-func socialNsec(a *cli.ParsedArgs) string {
-	nsec := cli.Flag(a, "nsec")
-	if nsec == "" {
-		nsec = envNsec()
-	}
-	return nsec
-}
-
 // runComment implements `ow comment <modelId> --content ...`: kind-2004
 // comment on the kind-2003 model event (social.ts runComment).
 func runComment(a *cli.ParsedArgs) (int, error) {
@@ -116,12 +108,16 @@ func runComment(a *cli.ParsedArgs) (int, error) {
 	if strings.TrimSpace(content) == "" {
 		return 0, fmt.Errorf("comment: --content is required")
 	}
+	rk, err := RequireSigningKey(a, "comment", true)
+	if err != nil {
+		return 0, err
+	}
 	event, err := signSocialEvent(commentKind, [][]string{
 		{"e", model.Event.ID}, // root = the kind-2003 model event
 		{"a", "2003:" + model.Event.Pubkey + ":" + modelID, ""},
 		{"p", model.Event.Pubkey},
 		{"d", modelID},
-	}, content, socialNsec(a))
+	}, content, rk.Nsec)
 	if err != nil {
 		return 0, err
 	}
@@ -140,6 +136,10 @@ func runComment(a *cli.ParsedArgs) (int, error) {
 // status (social.ts runSeedStatus).
 func runSeedStatus(a *cli.ParsedArgs) (int, error) {
 	model, modelID, err := resolveSocialModel(a)
+	if err != nil {
+		return 0, err
+	}
+	rk, err := RequireSigningKey(a, "seed-status", true)
 	if err != nil {
 		return 0, err
 	}
@@ -180,7 +180,7 @@ func runSeedStatus(a *cli.ParsedArgs) (int, error) {
 	for _, sid := range sliceIDs {
 		tags = append(tags, []string{"slice", sid})
 	}
-	event, err := signSocialEvent(seedStatusKind, tags, content, socialNsec(a))
+	event, err := signSocialEvent(seedStatusKind, tags, content, rk.Nsec)
 	if err != nil {
 		return 0, err
 	}
@@ -206,6 +206,10 @@ func runReport(a *cli.ParsedArgs) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	rk, err := RequireSigningKey(a, "report", true)
+	if err != nil {
+		return 0, err
+	}
 	content := cli.Flag(a, "content")
 	if !cli.HasFlag(a, "content") {
 		content = reportType
@@ -216,7 +220,7 @@ func runReport(a *cli.ParsedArgs) (int, error) {
 		{"x", model.InfoHashHex},
 		{"t", modelID},
 		{"l", reportType},
-	}, content, socialNsec(a))
+	}, content, rk.Nsec)
 	if err != nil {
 		return 0, err
 	}
